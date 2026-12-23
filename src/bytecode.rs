@@ -28,6 +28,23 @@ pub enum Instr {
     /// If TOS is falsy keep it and jump; otherwise pop it and fall through.
     JumpIfFalseKeep(u32),
     Compare(CmpOp),
+    /// Fused `Compare` + `PopJumpIfFalse`: jump if the comparison is falsy.
+    CompareJumpFalse {
+        op: CmpOp,
+        target: u32,
+    },
+    /// Fused `LoadName d; LoadName s; Inplace op; StoreName d` for fast names.
+    InplaceName {
+        dst: u32,
+        src: u32,
+        op: BinOp,
+    },
+    /// Fused `LoadName d; Const k; Inplace op; StoreName d` for fast names.
+    InplaceNameConst {
+        dst: u32,
+        k: u32,
+        op: BinOp,
+    },
     GetIter,
     ForNext(u32),
     BuildList(u32),
@@ -41,9 +58,27 @@ pub enum Instr {
         after: u32,
     },
     LoadSubscr,
+    /// Fused `LoadSubscr` + `PopJumpIfFalse`: jump if the item is falsy.
+    LoadSubscrJumpFalse {
+        target: u32,
+    },
     StoreSubscr,
+    /// Fused `LoadName obj; LoadName idx; Rot3; StoreSubscr` (fast names).
+    /// Consumes the value to store from the stack.
+    StoreSubscrFast {
+        obj: u32,
+        idx: u32,
+    },
     DeleteSubscr,
     LoadAttr(u32),
+    /// Resolves a method call target without materialising a bound method:
+    /// pushes `receiver` (or None) then the callable.
+    LoadMethod(u32),
+    /// Calls the pair pushed by `LoadMethod` with `argc` args / kwargs.
+    CallMethod {
+        argc: u32,
+        kwnames: Vec<u32>,
+    },
     StoreAttr(u32),
     DeleteAttr(u32),
     StoreTemp(u8),
@@ -84,10 +119,34 @@ pub enum Constant {
     Code(Rc<CodeObject>),
 }
 
+/// How a name in `CodeObject::names` resolves at runtime; assigned by the
+/// compiler so the VM needs no scope-set hashing while executing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    /// Module body: the module globals dict, then builtins.
+    Module,
+    /// Class body: class namespace, enclosing scopes, globals, builtins.
+    Class,
+    /// Function local stored in the frame's fast slot vector.
+    LocalFast,
+    /// Function local captured by a nested scope (cell variable).
+    LocalCell,
+    /// Explicitly declared `global`.
+    Global,
+    /// Explicitly declared `nonlocal`.
+    Nonlocal,
+    /// Free variable: enclosing scopes, globals, builtins.
+    Free,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeObject {
     pub name: String,
     pub params: Vec<String>,
+    /// Index in `names` for each parameter (parallel to `params`).
+    pub param_indices: Vec<u32>,
+    /// Resolution kind for each entry of `names`.
+    pub name_kinds: Vec<NameKind>,
     pub ntemps: u8,
     pub locals: HashSet<String>,
     pub globals: HashSet<String>,
@@ -142,6 +201,26 @@ impl CodeObject {
             Instr::LoadName(i) => format!("LOAD_NAME {}", name(i)),
             Instr::StoreName(i) => format!("STORE_NAME {}", name(i)),
             Instr::DeleteName(i) => format!("DELETE_NAME {}", name(i)),
+            Instr::CompareJumpFalse { op, target } => {
+                format!("COMPARE_JUMP_FALSE {op:?} -> {target}")
+            }
+            Instr::InplaceName { dst, src, op } => {
+                format!("INPLACE_NAME {} {:?}= {}", name(dst), op, name(src))
+            }
+            Instr::InplaceNameConst { dst, k, op } => {
+                format!(
+                    "INPLACE_NAME_CONST {} {:?}= {}",
+                    name(dst),
+                    op,
+                    self.fmt_const(*k)
+                )
+            }
+            Instr::LoadSubscrJumpFalse { target } => {
+                format!("LOAD_SUBSCR_JUMP_FALSE -> {target}")
+            }
+            Instr::StoreSubscrFast { obj, idx } => {
+                format!("STORE_SUBSCR_FAST {}[{}]", name(obj), name(idx))
+            }
             Instr::LoadAttr(i) => format!("LOAD_ATTR {}", name(i)),
             Instr::StoreAttr(i) => format!("STORE_ATTR {}", name(i)),
             Instr::DeleteAttr(i) => format!("DELETE_ATTR {}", name(i)),
@@ -151,6 +230,15 @@ impl CodeObject {
                 } else {
                     let kw: Vec<String> = kwnames.iter().map(name).collect();
                     format!("CALL {argc} kw={kw:?}")
+                }
+            }
+            Instr::LoadMethod(i) => format!("LOAD_METHOD {}", name(i)),
+            Instr::CallMethod { argc, kwnames } => {
+                if kwnames.is_empty() {
+                    format!("CALL_METHOD {argc}")
+                } else {
+                    let kw: Vec<String> = kwnames.iter().map(name).collect();
+                    format!("CALL_METHOD {argc} kw={kw:?}")
                 }
             }
             Instr::MakeFunction { code, defaults } => {

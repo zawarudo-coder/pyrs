@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::BinOp;
@@ -89,8 +88,8 @@ pub const EXCEPTIONS: &[(&str, &str)] = &[
     ("GeneratorExit", "BaseException"),
 ];
 
-pub fn builtins_table() -> HashMap<String, Value> {
-    let mut m = HashMap::new();
+pub fn builtins_table() -> FastMap<String, Value> {
+    let mut m = FastMap::default();
     for n in BUILTIN_FNS {
         m.insert((*n).to_string(), Value::Builtin(n));
     }
@@ -226,6 +225,30 @@ pub fn type_method_known(ty: &str, attr: &str) -> bool {
 
 pub fn perr<T>(kind: &str, msg: impl Into<String>) -> Result<T, PyError> {
     Err(PyError::new(kind, msg))
+}
+
+/// Sums plain int values; `Ok(None)` means a non-int forced the slow path.
+fn sum_int_values<'a, I: std::iter::Iterator<Item = &'a Value>>(
+    s0: i64,
+    iter: I,
+) -> Result<Option<i64>, PyError> {
+    let mut acc = s0;
+    for it in iter {
+        if let Value::Int(x) = it {
+            acc = match acc.checked_add(*x) {
+                Some(a) => a,
+                None => {
+                    return perr(
+                        "OverflowError",
+                        "integer overflow (pyrs integers are 64-bit)",
+                    )
+                }
+            };
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(acc))
 }
 
 fn check_args(fname: &str, args: &[Value], min: usize, max: usize) -> Result<(), PyError> {
@@ -369,7 +392,7 @@ impl Vm {
             Value::Tuple(t) => t.len() as i64,
             Value::Dict(d) => d.borrow().len() as i64,
             Value::Set(s) => s.borrow().len() as i64,
-            Value::Range(a, b, c) => range_len(*a, *b, *c),
+            Value::Range(r) => range_len(r.start, r.stop, r.step),
             v @ Value::Instance(_) => match self.try_dunder(v, "__len__", Vec::new())? {
                 Some(r) => as_int(&r).ok_or_else(|| {
                     PyError::new("TypeError", "__len__() should return an integer")
@@ -500,6 +523,34 @@ impl Vm {
             Some(v) => v.clone(),
             None => start_kw.unwrap_or(Value::Int(0)),
         };
+        // Fast path: summing plain ints avoids boxing each addition.
+        if let Value::Int(s0) = total {
+            let fast: Result<Option<i64>, PyError> = match &args[0] {
+                Value::List(l) => sum_int_values(s0, l.borrow().iter()),
+                Value::Tuple(t) => sum_int_values(s0, t.iter()),
+                _ => Ok(None),
+            };
+            if let Some(acc) = fast? {
+                return Ok(Value::Int(acc));
+            }
+            if let Value::Range(r) = &args[0] {
+                let mut acc = s0;
+                let mut cur = r.start;
+                while (r.step > 0 && cur < r.stop) || (r.step < 0 && cur > r.stop) {
+                    acc = match acc.checked_add(cur) {
+                        Some(x) => x,
+                        None => {
+                            return perr(
+                                "OverflowError",
+                                "integer overflow (pyrs integers are 64-bit)",
+                            )
+                        }
+                    };
+                    cur += r.step;
+                }
+                return Ok(Value::Int(acc));
+            }
+        }
         let items = self.into_values(&args[0])?;
         for v in items {
             total = self.binary_op(BinOp::Add, &total, &v, false)?;
@@ -1025,7 +1076,7 @@ impl Vm {
             Value::Bool(b) => *b as usize,
             Value::Int(i) => *i as usize,
             Value::Float(f) => f.to_bits() as usize,
-            Value::Range(a, _, _) => *a as usize,
+            Value::Range(r) => r.start as usize,
         };
         Ok(Value::Int(p as i64))
     }

@@ -5,6 +5,7 @@ use crate::bytecode::CodeObject;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -45,9 +46,45 @@ pub struct Function {
     pub closure: Option<Rc<Scope>>,
 }
 
+/// Non-cryptographic hasher for interpreter-internal tables (FNV-1a).
+#[derive(Default)]
+pub struct FastHasher {
+    hash: u64,
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.hash == 0 {
+            0xcbf29ce484222325
+        } else {
+            self.hash
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.hash = h;
+    }
+}
+
+/// `HashMap` with the interpreter's fast hasher.
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// A closure variable cell: `None` while unbound.
+pub type Cell = Rc<RefCell<Option<Value>>>;
+
+/// Captured variables of a frame, keyed by name (shared with nested scopes).
+pub type ScopeVars = Rc<RefCell<FastMap<String, Cell>>>;
+
 #[derive(Clone)]
 pub struct Scope {
-    pub vars: Rc<RefCell<HashMap<String, Value>>>,
+    pub vars: ScopeVars,
     pub parent: Option<Rc<Scope>>,
 }
 
@@ -93,7 +130,7 @@ impl Dict {
 pub struct ClassData {
     pub name: String,
     pub bases: Vec<Rc<RefCell<ClassData>>>,
-    pub dict: HashMap<String, Value>,
+    pub dict: FastMap<String, Value>,
 }
 
 /// Whether a value may be used as a dict key / set element.
@@ -127,7 +164,7 @@ pub fn set_remove(s: &Rc<RefCell<Vec<Value>>>, x: &Value) -> Option<Value> {
 #[derive(Clone)]
 pub struct InstanceData {
     pub class: Rc<RefCell<ClassData>>,
-    pub attrs: HashMap<String, Value>,
+    pub attrs: FastMap<String, Value>,
 }
 
 #[derive(Clone)]
@@ -251,6 +288,14 @@ impl Iterator {
     }
 }
 
+/// Payload of `Value::Range`; kept behind an `Rc` so `Value` stays 24 bytes.
+#[derive(Clone, Debug)]
+pub struct RangeVal {
+    pub start: i64,
+    pub stop: i64,
+    pub step: i64,
+}
+
 #[derive(Clone)]
 pub enum Value {
     None,
@@ -262,7 +307,7 @@ pub enum Value {
     Tuple(Rc<Vec<Value>>),
     Dict(Rc<RefCell<Dict>>),
     Set(Rc<RefCell<Vec<Value>>>),
-    Range(i64, i64, i64),
+    Range(Rc<RangeVal>),
     Iter(Rc<RefCell<Iterator>>),
     Function(Rc<Function>),
     Builtin(&'static str),
@@ -335,11 +380,11 @@ pub fn truthy(v: &Value) -> bool {
         Value::Tuple(t) => !t.is_empty(),
         Value::Dict(d) => !d.borrow().entries.is_empty(),
         Value::Set(s) => !s.borrow().is_empty(),
-        Value::Range(a, b, step) => {
-            if *step > 0 {
-                a < b
+        Value::Range(r) => {
+            if r.step > 0 {
+                r.start < r.stop
             } else {
-                a > b
+                r.start > r.stop
             }
         }
         _ => true,
@@ -413,11 +458,11 @@ pub fn val_eq(a: &Value, b: &Value) -> bool {
             let y = y.borrow();
             x.len() == y.len() && x.iter().all(|e| y.iter().any(|f| val_eq(e, f)))
         }
-        (Value::Range(a1, b1, s1), Value::Range(a2, b2, s2)) => {
+        (Value::Range(x), Value::Range(y)) => {
             // Compare by shape, not by materializing (ranges can be huge).
-            let n1 = range_len(*a1, *b1, *s1);
-            let n2 = range_len(*a2, *b2, *s2);
-            n1 == n2 && (n1 == 0 || (a1 == a2 && s1 == s2))
+            let n1 = range_len(x.start, x.stop, x.step);
+            let n2 = range_len(y.start, y.stop, y.step);
+            n1 == n2 && (n1 == 0 || (x.start == y.start && x.step == y.step))
         }
         (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
         (Value::Class(x), Value::Class(y)) => Rc::ptr_eq(x, y),
@@ -457,7 +502,9 @@ pub fn ptr_eq(a: &Value, b: &Value) -> bool {
         (Value::Class(x), Value::Class(y)) => Rc::ptr_eq(x, y),
         (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => x == y,
-        (Value::Range(a, b, c), Value::Range(d, e, f)) => a == d && b == e && c == f,
+        (Value::Range(x), Value::Range(y)) => {
+            x.start == y.start && x.stop == y.stop && x.step == y.step
+        }
         (Value::Slice(x), Value::Slice(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
@@ -511,9 +558,9 @@ pub fn range_len(start: i64, stop: i64, step: i64) -> i64 {
 }
 
 pub fn range_vec(v: &Value) -> Vec<Value> {
-    if let Value::Range(start, stop, step) = v {
-        let n = range_len(*start, *stop, *step);
-        (0..n).map(|i| Value::Int(*start + i * *step)).collect()
+    if let Value::Range(r) = v {
+        let n = range_len(r.start, r.stop, r.step);
+        (0..n).map(|i| Value::Int(r.start + i * r.step)).collect()
     } else {
         Vec::new()
     }
@@ -526,10 +573,10 @@ pub fn iter_value(v: &Value) -> Result<Value, PyError> {
         Value::Str(s) => Iterator::Str(s.chars().collect(), 0),
         Value::Dict(d) => Iterator::DictKeys(d.clone(), 0),
         Value::Set(s) => Iterator::Set(s.clone(), 0),
-        Value::Range(a, b, c) => Iterator::Range {
-            cur: *a,
-            stop: *b,
-            step: *c,
+        Value::Range(r) => Iterator::Range {
+            cur: r.start,
+            stop: r.stop,
+            step: r.step,
         },
         Value::Iter(it) => return Ok(Value::Iter(it.clone())),
         other => {
@@ -693,11 +740,11 @@ pub fn to_repr(v: &Value) -> String {
                 format!("{{{}}}", items.join(", "))
             }
         }
-        Value::Range(a, b, c) => {
-            if *c == 1 {
-                format!("range({}, {})", a, b)
+        Value::Range(r) => {
+            if r.step == 1 {
+                format!("range({}, {})", r.start, r.stop)
             } else {
-                format!("range({}, {}, {})", a, b, c)
+                format!("range({}, {}, {})", r.start, r.stop, r.step)
             }
         }
         Value::Iter(_) => "<iterator>".to_string(),

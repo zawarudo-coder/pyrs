@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::ast::{BinOp, CmpOp, UnOp};
 use crate::builtins;
-use crate::bytecode::{CodeObject, Constant, Instr};
+use crate::bytecode::{CodeObject, Constant, Instr, NameKind};
 use crate::value::*;
 
 const MAX_DEPTH: usize = 64;
@@ -25,8 +25,21 @@ struct Frame {
     code: Rc<CodeObject>,
     ip: usize,
     stack: Vec<Value>,
-    locals: Rc<RefCell<HashMap<String, Value>>>,
+    /// Namespace for class-body frames (module code uses `Vm::globals`).
+    locals: Option<Rc<RefCell<FastMap<String, Value>>>>,
+    /// Fast local slots indexed by name index (`NameKind::LocalFast`).
+    fast: Vec<Option<Value>>,
+    /// Closure cells indexed by name index: own cells (`LocalCell`) and
+    /// cached enclosing cells (`Nonlocal` / `Free`).
+    cells: Vec<Option<Cell>>,
+    /// This frame's own cells, shared with nested scopes.
+    scope_vars: Option<ScopeVars>,
     parent: Option<Rc<Scope>>,
+    /// Module frames: `Vm::globals_gen` the fast cache was synced at.
+    gen: u64,
+    /// Module frames: name indices stored since the last globals flush.
+    dirty: Vec<u32>,
+    dirty_flags: Vec<bool>,
     temps: Vec<Value>,
     handlers: Vec<Handler>,
 }
@@ -50,25 +63,43 @@ enum Flow {
     Return(Value),
 }
 
+enum Hot {
+    Next,
+    Cold,
+    Returned,
+}
+
 pub struct Vm {
-    pub globals: Rc<RefCell<HashMap<String, Value>>>,
-    pub(crate) builtins: HashMap<String, Value>,
+    pub globals: Rc<RefCell<FastMap<String, Value>>>,
+    /// Bumped whenever non-module code writes/deletes a global, invalidating
+    /// module-frame fast caches.
+    pub(crate) globals_gen: u64,
+    pub(crate) builtins: FastMap<String, Value>,
     pub(crate) output: Option<Rc<RefCell<Vec<u8>>>>,
     pub(crate) depth: usize,
     pub(crate) last_exc: Option<Value>,
     pub(crate) known_classes: HashMap<String, Rc<RefCell<ClassData>>>,
     pub(crate) ext_classes: HashMap<&'static str, Rc<RefCell<ClassData>>>,
+    /// Recycled frame vectors (locals / temps / stack) to cut malloc churn
+    /// in call-heavy code.
+    pool_fast: Vec<Vec<Option<Value>>>,
+    pool_temps: Vec<Vec<Value>>,
+    pool_stack: Vec<Vec<Value>>,
 }
 
 impl Vm {
     pub fn new() -> Vm {
         Vm {
-            globals: Rc::new(RefCell::new(HashMap::new())),
+            globals: Rc::new(RefCell::new(FastMap::default())),
+            globals_gen: 0,
             builtins: builtins::builtins_table(),
             output: None,
             depth: 0,
             last_exc: None,
             known_classes: HashMap::new(),
+            pool_fast: Vec::new(),
+            pool_temps: Vec::new(),
+            pool_stack: Vec::new(),
             ext_classes: HashMap::new(),
         }
     }
@@ -80,18 +111,50 @@ impl Vm {
     }
 
     pub fn run_module(&mut self, code: Rc<CodeObject>) -> Result<Value, PyError> {
-        let locals = self.globals.clone();
         let temps = vec![Value::None; code.ntemps as usize];
+        let names_len = code.names.len();
+        let fast = vec![None; names_len];
         let mut frame = Frame {
             code,
             ip: 0,
-            stack: Vec::new(),
-            locals,
+            stack: Vec::with_capacity(8),
+            locals: None,
+            fast,
+            cells: Vec::new(),
+            scope_vars: None,
             parent: None,
+            gen: self.globals_gen,
+            dirty: Vec::new(),
+            dirty_flags: vec![false; names_len],
             temps,
             handlers: Vec::new(),
         };
-        self.execute_frame(&mut frame)
+        let res = self.execute_frame(&mut frame);
+        self.flush_module_globals(&mut frame);
+        res
+    }
+
+    /// Writes module-frame cached names back to the globals dict. Module
+    /// stores defer this so hot loops do not hash on every assignment.
+    fn flush_module_globals(&mut self, frame: &mut Frame) {
+        if frame.dirty.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut frame.dirty);
+        let code = frame.code.clone();
+        let mut globals = self.globals.borrow_mut();
+        for idx in dirty {
+            let i = idx as usize;
+            match &frame.fast[i] {
+                Some(v) => map_store(&mut globals, &code.names[i], v.clone()),
+                None => {
+                    globals.remove(&code.names[i]);
+                }
+            }
+            if i < frame.dirty_flags.len() {
+                frame.dirty_flags[i] = false;
+            }
+        }
     }
 
     pub(crate) fn write_out(&mut self, s: &str) {
@@ -123,7 +186,7 @@ impl Vm {
         let c = Rc::new(RefCell::new(ClassData {
             name: name.to_string(),
             bases,
-            dict: HashMap::new(),
+            dict: FastMap::default(),
         }));
         self.ext_classes.insert(name, c.clone());
         c
@@ -150,63 +213,111 @@ impl Vm {
             None
         } else if frame.code.is_class_body {
             frame.parent.clone()
-        } else {
+        } else if let Some(vars) = &frame.scope_vars {
             Some(Rc::new(Scope {
-                vars: frame.locals.clone(),
+                vars: vars.clone(),
                 parent: frame.parent.clone(),
             }))
+        } else {
+            frame.parent.clone()
         }
     }
 
-    fn load_name(&mut self, frame: &Frame, name: &str) -> Result<Value, PyError> {
-        let code = &frame.code;
-        if code.is_module {
-            if let Some(v) = frame.locals.borrow().get(name) {
-                return Ok(v.clone());
-            }
-            return self.global_or_builtin(name);
-        }
-        if code.is_class_body {
-            if let Some(v) = frame.locals.borrow().get(name) {
-                return Ok(v.clone());
-            }
-            if let Some(scope) = &frame.parent {
-                if let Some(v) = scope_get(scope, name) {
-                    return Ok(v);
+    /// Name loads other than `LocalFast`, which the interpreter inlines.
+    fn load_slow_name(
+        &mut self,
+        frame: &mut Frame,
+        code: &Rc<CodeObject>,
+        idx: usize,
+    ) -> Result<Value, PyError> {
+        let name = code.names[idx].as_str();
+        match code.name_kinds[idx] {
+            NameKind::LocalFast => unreachable!("LocalFast handled inline"),
+            NameKind::LocalCell => {
+                let cell = frame.cells[idx].as_ref().expect("local cell");
+                match cell.borrow().clone() {
+                    Some(v) => Ok(v),
+                    None => Self::err(
+                        "UnboundLocalError",
+                        format!(
+                            "cannot access local variable '{name}' where it is not associated with a value"
+                        ),
+                    ),
                 }
             }
-            return self.global_or_builtin(name);
-        }
-        if code.globals.contains(name) {
-            return self.global_or_builtin(name);
-        }
-        if code.nonlocals.contains(name) {
-            if let Some(scope) = &frame.parent {
-                if let Some(v) = scope_get(scope, name) {
-                    return Ok(v);
+            NameKind::Module | NameKind::Global => self.global_or_builtin(name),
+            NameKind::Class => {
+                if let Some(ns) = &frame.locals {
+                    if let Some(v) = ns.borrow().get(name) {
+                        return Ok(v.clone());
+                    }
+                }
+                if let Some(scope) = &frame.parent {
+                    if let Some(v) = scope_get_cell(scope, name) {
+                        return Ok(v);
+                    }
+                }
+                self.global_or_builtin(name)
+            }
+            NameKind::Nonlocal => {
+                let cached = frame.cells.get(idx).and_then(|c| c.clone());
+                let cell = match cached {
+                    Some(c) => c,
+                    None => match scope_find_cell(&frame.parent, name) {
+                        Some(c) => {
+                            frame.cells[idx] = Some(c.clone());
+                            c
+                        }
+                        None => {
+                            return Self::err(
+                                "NameError",
+                                format!(
+                                    "free variable '{name}' referenced before assignment in enclosing scope"
+                                ),
+                            )
+                        }
+                    },
+                };
+                let val = cell.borrow().clone();
+                match val {
+                    Some(v) => Ok(v),
+                    None => Self::err(
+                        "NameError",
+                        format!(
+                            "free variable '{name}' referenced before assignment in enclosing scope"
+                        ),
+                    ),
                 }
             }
-            return Self::err(
-                "NameError",
-                format!("free variable '{name}' referenced before assignment in enclosing scope"),
-            );
-        }
-        if code.locals.contains(name) {
-            let found = frame.locals.borrow().get(name).cloned();
-            return match found {
-                Some(v) => Ok(v),
-                None => Self::err(
-                    "UnboundLocalError",
-                    format!("cannot access local variable '{name}' where it is not associated with a value"),
-                ),
-            };
-        }
-        if let Some(scope) = &frame.parent {
-            if let Some(v) = scope_get(scope, name) {
-                return Ok(v);
+            NameKind::Free => {
+                if let Some(cell) = frame.cells.get(idx).and_then(|c| c.clone()) {
+                    let val = cell.borrow().clone();
+                    return match val {
+                        Some(v) => Ok(v),
+                        None => Self::err(
+                            "NameError",
+                            format!(
+                                "free variable '{name}' referenced before assignment in enclosing scope"
+                            ),
+                        ),
+                    };
+                }
+                if let Some(cell) = scope_find_cell(&frame.parent, name) {
+                    frame.cells[idx] = Some(cell.clone());
+                    let val = cell.borrow().clone();
+                    return match val {
+                        Some(v) => Ok(v),
+                        None => Self::err(
+                            "NameError",
+                            format!(
+                                "free variable '{name}' referenced before assignment in enclosing scope"
+                            ),
+                        ),
+                    };
+                }
+                self.global_or_builtin(name)
             }
         }
-        self.global_or_builtin(name)
     }
 
     fn global_or_builtin(&self, name: &str) -> Result<Value, PyError> {
@@ -220,73 +331,156 @@ impl Vm {
         Self::err("NameError", format!("name '{name}' is not defined"))
     }
 
-    fn store_name(&mut self, frame: &Frame, name: &str, value: Value) -> Result<(), PyError> {
-        let code = &frame.code;
-        if code.is_module {
-            frame.locals.borrow_mut().insert(name.to_string(), value);
-            return Ok(());
-        }
-        if code.globals.contains(name) {
-            self.globals.borrow_mut().insert(name.to_string(), value);
-            return Ok(());
-        }
-        if code.nonlocals.contains(name) {
-            if scope_set(&frame.parent, name, value) {
-                return Ok(());
+    fn store_slow_name(
+        &mut self,
+        frame: &mut Frame,
+        code: &Rc<CodeObject>,
+        idx: usize,
+        value: Value,
+    ) -> Result<(), PyError> {
+        let name = code.names[idx].as_str();
+        match code.name_kinds[idx] {
+            NameKind::LocalFast => unreachable!("LocalFast handled inline"),
+            NameKind::LocalCell => {
+                let cell = frame.cells[idx].as_ref().expect("local cell");
+                *cell.borrow_mut() = Some(value);
+                Ok(())
             }
-            return Self::err(
-                "NameError",
-                format!("no binding for nonlocal '{name}' found"),
-            );
-        }
-        frame.locals.borrow_mut().insert(name.to_string(), value);
-        Ok(())
-    }
-
-    fn delete_name(&mut self, frame: &Frame, name: &str) -> Result<(), PyError> {
-        let code = &frame.code;
-        if code.is_module || code.is_class_body {
-            let removed = frame.locals.borrow_mut().remove(name).is_some();
-            if removed {
-                return Ok(());
+            NameKind::Module => {
+                map_store(&mut self.globals.borrow_mut(), name, value);
+                Ok(())
             }
-            return Self::err("NameError", format!("name '{name}' is not defined"));
-        }
-        if code.globals.contains(name) {
-            let removed = self.globals.borrow_mut().remove(name).is_some();
-            if removed {
-                return Ok(());
+            NameKind::Global => {
+                map_store(&mut self.globals.borrow_mut(), name, value);
+                self.globals_gen = self.globals_gen.wrapping_add(1);
+                Ok(())
             }
-            return Self::err("NameError", format!("name '{name}' is not defined"));
-        }
-        if code.nonlocals.contains(name) {
-            if let Some(scope) = &frame.parent {
-                let mut cur = Some(scope.clone());
-                while let Some(s) = cur {
-                    let removed = s.vars.borrow_mut().remove(name).is_some();
-                    if removed {
+            NameKind::Class => {
+                if code.globals.contains(name) {
+                    map_store(&mut self.globals.borrow_mut(), name, value);
+                    self.globals_gen = self.globals_gen.wrapping_add(1);
+                    return Ok(());
+                }
+                if code.nonlocals.contains(name) {
+                    if scope_set_cell(&frame.parent, name, value) {
                         return Ok(());
                     }
-                    cur = s.parent.clone();
+                    return Self::err(
+                        "NameError",
+                        format!("no binding for nonlocal '{name}' found"),
+                    );
+                }
+                if let Some(ns) = &frame.locals {
+                    map_store(&mut ns.borrow_mut(), name, value);
+                    return Ok(());
+                }
+                Self::err("NameError", format!("name '{name}' is not defined"))
+            }
+            NameKind::Nonlocal => {
+                let cached = frame.cells.get(idx).and_then(|c| c.clone());
+                let cell = match cached {
+                    Some(c) => c,
+                    None => match scope_find_cell(&frame.parent, name) {
+                        Some(c) => {
+                            frame.cells[idx] = Some(c.clone());
+                            c
+                        }
+                        None => {
+                            return Self::err(
+                                "NameError",
+                                format!("no binding for nonlocal '{name}' found"),
+                            )
+                        }
+                    },
+                };
+                *cell.borrow_mut() = Some(value);
+                Ok(())
+            }
+            NameKind::Free => Self::err("NameError", format!("name '{name}' is not defined")),
+        }
+    }
+
+    fn delete_slow_name(
+        &mut self,
+        frame: &mut Frame,
+        code: &Rc<CodeObject>,
+        idx: usize,
+    ) -> Result<(), PyError> {
+        let name = code.names[idx].as_str();
+        match code.name_kinds[idx] {
+            NameKind::LocalFast => unreachable!("LocalFast handled inline"),
+            NameKind::LocalCell => {
+                let cell = frame.cells[idx].as_ref().expect("local cell");
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    return Self::err(
+                        "UnboundLocalError",
+                        format!(
+                            "cannot access local variable '{name}' where it is not associated with a value"
+                        ),
+                    );
+                }
+                *slot = None;
+                Ok(())
+            }
+            NameKind::Module => {
+                let removed = self.globals.borrow_mut().remove(name).is_some();
+                if removed {
+                    Ok(())
+                } else {
+                    Self::err("NameError", format!("name '{name}' is not defined"))
                 }
             }
-            return Self::err(
-                "NameError",
-                format!("free variable '{name}' referenced before assignment"),
-            );
-        }
-        let removed = frame.locals.borrow_mut().remove(name).is_some();
-        if removed {
-            Ok(())
-        } else if code.locals.contains(name) {
-            Self::err(
-                "UnboundLocalError",
-                format!(
-                    "cannot access local variable '{name}' where it is not associated with a value"
-                ),
-            )
-        } else {
-            Self::err("NameError", format!("name '{name}' is not defined"))
+            NameKind::Global => {
+                let removed = self.globals.borrow_mut().remove(name).is_some();
+                self.globals_gen = self.globals_gen.wrapping_add(1);
+                if removed {
+                    Ok(())
+                } else {
+                    Self::err("NameError", format!("name '{name}' is not defined"))
+                }
+            }
+            NameKind::Class => {
+                if code.globals.contains(name) {
+                    let removed = self.globals.borrow_mut().remove(name).is_some();
+                    self.globals_gen = self.globals_gen.wrapping_add(1);
+                    return if removed {
+                        Ok(())
+                    } else {
+                        Self::err("NameError", format!("name '{name}' is not defined"))
+                    };
+                }
+                if code.nonlocals.contains(name) {
+                    if let Some(cell) = scope_find_cell(&frame.parent, name) {
+                        *cell.borrow_mut() = None;
+                        return Ok(());
+                    }
+                    return Self::err(
+                        "NameError",
+                        format!("free variable '{name}' referenced before assignment"),
+                    );
+                }
+                let removed = match &frame.locals {
+                    Some(ns) => ns.borrow_mut().remove(name).is_some(),
+                    None => false,
+                };
+                if removed {
+                    Ok(())
+                } else {
+                    Self::err("NameError", format!("name '{name}' is not defined"))
+                }
+            }
+            NameKind::Nonlocal => {
+                if let Some(cell) = scope_find_cell(&frame.parent, name) {
+                    *cell.borrow_mut() = None;
+                    return Ok(());
+                }
+                Self::err(
+                    "NameError",
+                    format!("free variable '{name}' referenced before assignment"),
+                )
+            }
+            NameKind::Free => Self::err("NameError", format!("name '{name}' is not defined")),
         }
     }
 }
@@ -297,28 +491,81 @@ impl Default for Vm {
     }
 }
 
-fn scope_get(scope: &Rc<Scope>, name: &str) -> Option<Value> {
+fn set_param(
+    fast: &mut [Option<Value>],
+    cells: &mut [Option<Cell>],
+    code: &CodeObject,
+    slot: usize,
+    v: Value,
+) {
+    let idx = code.param_indices[slot] as usize;
+    if code.name_kinds[idx] == NameKind::LocalCell {
+        let cell = cells[idx].as_ref().expect("param cell");
+        *cell.borrow_mut() = Some(v);
+    } else {
+        fast[idx] = Some(v);
+    }
+}
+
+fn param_bound(
+    fast: &[Option<Value>],
+    cells: &[Option<Cell>],
+    code: &CodeObject,
+    slot: usize,
+) -> bool {
+    let idx = code.param_indices[slot] as usize;
+    if code.name_kinds[idx] == NameKind::LocalCell {
+        cells[idx].as_ref().expect("param cell").borrow().is_some()
+    } else {
+        fast[idx].is_some()
+    }
+}
+
+fn map_store<S: std::hash::BuildHasher>(
+    map: &mut HashMap<String, Value, S>,
+    name: &str,
+    value: Value,
+) {
+    if let Some(slot) = map.get_mut(name) {
+        *slot = value;
+    } else {
+        map.insert(name.to_string(), value);
+    }
+}
+
+fn scope_get_cell(scope: &Rc<Scope>, name: &str) -> Option<Value> {
     let mut cur = Some(scope.clone());
     while let Some(s) = cur {
-        if let Some(v) = s.vars.borrow().get(name) {
-            return Some(v.clone());
+        let cell = s.vars.borrow().get(name).cloned();
+        if let Some(cell) = cell {
+            if let Some(v) = cell.borrow().clone() {
+                return Some(v);
+            }
         }
         cur = s.parent.clone();
     }
     None
 }
 
-fn scope_set(scope: &Option<Rc<Scope>>, name: &str, value: Value) -> bool {
+fn scope_find_cell(scope: &Option<Rc<Scope>>, name: &str) -> Option<Cell> {
     let mut cur = scope.clone();
     while let Some(s) = cur {
-        let has = s.vars.borrow().contains_key(name);
-        if has {
-            s.vars.borrow_mut().insert(name.to_string(), value);
-            return true;
+        let cell = s.vars.borrow().get(name).cloned();
+        if cell.is_some() {
+            return cell;
         }
         cur = s.parent.clone();
     }
-    false
+    None
+}
+
+fn scope_set_cell(scope: &Option<Rc<Scope>>, name: &str, value: Value) -> bool {
+    if let Some(cell) = scope_find_cell(scope, name) {
+        *cell.borrow_mut() = Some(value);
+        true
+    } else {
+        false
+    }
 }
 
 /// Raises TypeError for unhashable dict keys / set elements.
@@ -362,31 +609,654 @@ pub(crate) fn class_derives_from(
 impl Vm {
     fn execute_frame(&mut self, frame: &mut Frame) -> Result<Value, PyError> {
         let code = frame.code.clone();
+        let code_len = code.code.len();
         loop {
-            if frame.ip >= code.code.len() {
+            if frame.ip >= code_len {
                 return Ok(Value::None);
             }
             let ip = frame.ip;
-            let instr = code.code[ip].clone();
+            let instr = &code.code[ip];
             frame.ip += 1;
-            match self.exec_instr(frame, &code, &instr) {
+
+            // Hot instructions are handled by `step_hot` (kept out of this
+            // frame so recursion depth does not pay for its locals).
+            match self.step_hot(frame, &code, instr) {
+                Ok(Hot::Next) => continue,
+                Ok(Hot::Cold) => {}
+                Ok(Hot::Returned) => return Ok(frame.pop()),
+                Err(e) => {
+                    self.deliver_error(frame, &code, ip, *e)?;
+                    continue;
+                }
+            }
+            match self.exec_instr(frame, &code, instr) {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Return(v)) => return Ok(v),
-                Err(mut e) => {
-                    let line = code.lines.get(ip).copied().unwrap_or(0);
-                    e.trace.push((code.name.clone(), line));
-                    if let Some(h) = frame.handlers.pop() {
-                        let exc = Value::Exception(Rc::new(e));
-                        self.last_exc = Some(exc.clone());
-                        frame.stack.truncate(h.stack_len);
-                        frame.stack.push(exc);
-                        frame.ip = h.target;
-                    } else {
-                        return Err(e);
-                    }
+                Err(e) => {
+                    self.deliver_error(frame, &code, ip, e)?;
                 }
             }
         }
+    }
+
+    /// Routes an exception to the innermost handler, or propagates it with
+    /// its traceback line appended.
+    #[cold]
+    fn deliver_error(
+        &mut self,
+        frame: &mut Frame,
+        code: &Rc<CodeObject>,
+        ip: usize,
+        mut e: PyError,
+    ) -> Result<(), PyError> {
+        let line = code.lines.get(ip).copied().unwrap_or(0);
+        e.trace.push((code.name.clone(), line));
+        if let Some(h) = frame.handlers.pop() {
+            let exc = Value::Exception(Rc::new(e));
+            self.last_exc = Some(exc.clone());
+            frame.stack.truncate(h.stack_len);
+            frame.stack.push(exc);
+            frame.ip = h.target;
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+
+    /// One interpreter step for the instructions that dominate loops. Returns
+    /// `Hot::Cold` for anything delegated to `exec_instr`.
+    fn step_hot(
+        &mut self,
+        frame: &mut Frame,
+        code: &Rc<CodeObject>,
+        instr: &Instr,
+    ) -> Result<Hot, Box<PyError>> {
+        match instr {
+            Instr::Const(i) => {
+                let v = match code.consts.get(*i as usize) {
+                    Some(Constant::Int(x)) => Value::Int(*x),
+                    Some(Constant::Float(x)) => Value::Float(*x),
+                    Some(Constant::Str(s)) => Value::Str(Rc::new(s.clone())),
+                    Some(Constant::Bool(b)) => Value::Bool(*b),
+                    Some(Constant::None) | Some(Constant::Code(_)) | None => Value::None,
+                };
+                frame.push(v);
+            }
+            Instr::LoadName(i) => {
+                let idx = *i as usize;
+                let v = match code.name_kinds[idx] {
+                    NameKind::LocalFast => match &frame.fast[idx] {
+                        Some(v) => v.clone(),
+                        None => {
+                            let name = &code.names[idx];
+                            return Err(Box::new(PyError::new(
+                                "UnboundLocalError",
+                                format!(
+                                    "cannot access local variable '{name}' where it is not associated with a value"
+                                ),
+                            )));
+                        }
+                    },
+                    NameKind::Module => {
+                        if frame.gen != self.globals_gen {
+                            for slot in frame.fast.iter_mut() {
+                                *slot = None;
+                            }
+                            frame.gen = self.globals_gen;
+                        }
+                        match &frame.fast[idx] {
+                            Some(v) => v.clone(),
+                            None => {
+                                let name = &code.names[idx];
+                                let found = self.globals.borrow().get(name).cloned();
+                                match found {
+                                    Some(v) => {
+                                        frame.fast[idx] = Some(v.clone());
+                                        v
+                                    }
+                                    None => match self.builtins.get(name).cloned() {
+                                        Some(v) => {
+                                            frame.fast[idx] = Some(v.clone());
+                                            v
+                                        }
+                                        None => {
+                                            return Err(Box::new(PyError::new(
+                                                "NameError",
+                                                format!("name '{name}' is not defined"),
+                                            )));
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    _ => self.load_slow_name(frame, code, idx)?,
+                };
+                frame.push(v);
+            }
+            Instr::StoreName(i) => {
+                let idx = *i as usize;
+                let v = frame.pop();
+                match code.name_kinds[idx] {
+                    NameKind::LocalFast => frame.fast[idx] = Some(v),
+                    NameKind::Module => {
+                        if frame.gen != self.globals_gen {
+                            for slot in frame.fast.iter_mut() {
+                                *slot = None;
+                            }
+                            frame.gen = self.globals_gen;
+                        }
+                        frame.fast[idx] = Some(v);
+                        if !frame.dirty_flags[idx] {
+                            frame.dirty_flags[idx] = true;
+                            frame.dirty.push(idx as u32);
+                        }
+                    }
+                    _ => self.store_slow_name(frame, code, idx, v)?,
+                }
+            }
+            Instr::Pop => {
+                frame.pop();
+            }
+            Instr::Dup => {
+                let v = frame.peek();
+                frame.push(v);
+            }
+            Instr::Dup2 => {
+                let n = frame.stack.len();
+                if n >= 2 {
+                    let a = frame.stack[n - 2].clone();
+                    let b = frame.stack[n - 1].clone();
+                    frame.push(a);
+                    frame.push(b);
+                }
+            }
+            Instr::Rot3 => {
+                let c = frame.pop();
+                let b = frame.pop();
+                let a = frame.pop();
+                frame.push(b);
+                frame.push(c);
+                frame.push(a);
+            }
+            Instr::Swap => {
+                let b = frame.pop();
+                let a = frame.pop();
+                frame.push(b);
+                frame.push(a);
+            }
+            Instr::Unary(op) => {
+                let v = frame.pop();
+                let r = match (op, &v) {
+                    (UnOp::Neg, Value::Int(x)) => match x.checked_neg() {
+                        Some(n) => Value::Int(n),
+                        None => return Err(Box::new(overflow())),
+                    },
+                    (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
+                    (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                    _ => self.unary_op(*op, &v)?,
+                };
+                frame.push(r);
+            }
+            Instr::Bin(op) | Instr::Inplace(op) => {
+                let b = frame.pop();
+                let a = frame.pop();
+                let r = if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                    match op {
+                        BinOp::Add => match x.checked_add(*y) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(Box::new(overflow())),
+                        },
+                        BinOp::Sub => match x.checked_sub(*y) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(Box::new(overflow())),
+                        },
+                        BinOp::Mul => match x.checked_mul(*y) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(Box::new(overflow())),
+                        },
+                        BinOp::FloorDiv => {
+                            if *y == 0 {
+                                return Err(Box::new(PyError::new(
+                                    "ZeroDivisionError",
+                                    "integer division or modulo by zero",
+                                )));
+                            }
+                            Value::Int(floor_div(*x, *y)?)
+                        }
+                        BinOp::Mod => {
+                            if *y == 0 {
+                                return Err(Box::new(PyError::new(
+                                    "ZeroDivisionError",
+                                    "integer modulo by zero",
+                                )));
+                            }
+                            Value::Int(py_mod(*x, *y))
+                        }
+                        BinOp::BitOr => Value::Int(x | y),
+                        BinOp::BitXor => Value::Int(x ^ y),
+                        BinOp::BitAnd => Value::Int(x & y),
+                        _ => self.binary_op(*op, &a, &b, matches!(instr, Instr::Inplace(_)))?,
+                    }
+                } else {
+                    self.binary_op(*op, &a, &b, matches!(instr, Instr::Inplace(_)))?
+                };
+                frame.push(r);
+            }
+            Instr::Jump(target) => {
+                frame.ip = *target as usize;
+            }
+            Instr::PopJumpIfFalse(target) => {
+                let v = frame.pop();
+                let yes = match &v {
+                    Value::Bool(b) => *b,
+                    Value::Int(x) => *x != 0,
+                    Value::None => false,
+                    Value::Float(x) => *x != 0.0,
+                    Value::Str(s) => !s.is_empty(),
+                    _ => self.quick_truthy(&v)?,
+                };
+                if !yes {
+                    frame.ip = *target as usize;
+                }
+            }
+            Instr::PopJumpIfTrue(target) => {
+                let v = frame.pop();
+                let yes = match &v {
+                    Value::Bool(b) => *b,
+                    Value::Int(x) => *x != 0,
+                    Value::None => false,
+                    Value::Float(x) => *x != 0.0,
+                    Value::Str(s) => !s.is_empty(),
+                    _ => self.quick_truthy(&v)?,
+                };
+                if yes {
+                    frame.ip = *target as usize;
+                }
+            }
+            Instr::JumpIfFalseKeep(target) => {
+                let v = frame.peek();
+                let yes = match &v {
+                    Value::Bool(b) => *b,
+                    Value::Int(x) => *x != 0,
+                    Value::None => false,
+                    Value::Float(x) => *x != 0.0,
+                    Value::Str(s) => !s.is_empty(),
+                    _ => self.quick_truthy(&v)?,
+                };
+                if !yes {
+                    frame.ip = *target as usize;
+                } else {
+                    frame.pop();
+                }
+            }
+            Instr::Compare(op) => {
+                let b = frame.pop();
+                let a = frame.pop();
+                let r = match (op, &a, &b) {
+                    (CmpOp::Eq, Value::Int(x), Value::Int(y)) => Value::Bool(x == y),
+                    (CmpOp::NotEq, Value::Int(x), Value::Int(y)) => Value::Bool(x != y),
+                    (CmpOp::Lt, Value::Int(x), Value::Int(y)) => Value::Bool(x < y),
+                    (CmpOp::Gt, Value::Int(x), Value::Int(y)) => Value::Bool(x > y),
+                    (CmpOp::LtEq, Value::Int(x), Value::Int(y)) => Value::Bool(x <= y),
+                    (CmpOp::GtEq, Value::Int(x), Value::Int(y)) => Value::Bool(x >= y),
+                    (CmpOp::Eq, Value::Str(x), Value::Str(y)) => Value::Bool(x == y),
+                    (CmpOp::NotEq, Value::Str(x), Value::Str(y)) => Value::Bool(x != y),
+                    _ => self.compare_op(*op, &a, &b)?,
+                };
+                frame.push(r);
+            }
+            Instr::Call { argc, kwnames } => {
+                self.flush_module_globals(frame);
+                let mut kwargs = Vec::with_capacity(kwnames.len());
+                for idx in kwnames.iter().rev() {
+                    let v = frame.pop();
+                    kwargs.push((code.names[*idx as usize].clone(), v));
+                }
+                kwargs.reverse();
+                let mut args = Vec::with_capacity(*argc as usize);
+                for _ in 0..*argc {
+                    args.push(frame.pop());
+                }
+                args.reverse();
+                let func = frame.pop();
+                let result = self.call_value(&func, args, kwargs)?;
+                frame.push(result);
+            }
+            Instr::LoadMethod(i) => {
+                let name = &code.names[*i as usize];
+                let obj = frame.pop();
+                let (receiver, callable) = self.get_method(&obj, name)?;
+                match receiver {
+                    Some(r) => frame.push(r),
+                    None => frame.push(Value::None),
+                }
+                frame.push(callable);
+            }
+            Instr::CallMethod { argc, kwnames } => {
+                self.flush_module_globals(frame);
+                let mut kwargs = Vec::with_capacity(kwnames.len());
+                for idx in kwnames.iter().rev() {
+                    let v = frame.pop();
+                    kwargs.push((code.names[*idx as usize].clone(), v));
+                }
+                kwargs.reverse();
+                let mut args = Vec::with_capacity(*argc as usize);
+                for _ in 0..*argc {
+                    args.push(frame.pop());
+                }
+                args.reverse();
+                let callable = frame.pop();
+                let receiver = frame.pop();
+                let result = if matches!(receiver, Value::None) {
+                    self.call_value(&callable, args, kwargs)?
+                } else if let Value::Function(f) = &callable {
+                    let f = f.clone();
+                    self.call_function_inner(&f, Some(receiver), args, kwargs)?
+                } else {
+                    self.call_value(&callable, args, kwargs)?
+                };
+                frame.push(result);
+            }
+            Instr::CompareJumpFalse { op, target } => {
+                let b = frame.pop();
+                let a = frame.pop();
+                let yes = match (op, &a, &b) {
+                    (CmpOp::Eq, Value::Int(x), Value::Int(y)) => x == y,
+                    (CmpOp::NotEq, Value::Int(x), Value::Int(y)) => x != y,
+                    (CmpOp::Lt, Value::Int(x), Value::Int(y)) => x < y,
+                    (CmpOp::Gt, Value::Int(x), Value::Int(y)) => x > y,
+                    (CmpOp::LtEq, Value::Int(x), Value::Int(y)) => x <= y,
+                    (CmpOp::GtEq, Value::Int(x), Value::Int(y)) => x >= y,
+                    (CmpOp::Eq, Value::Str(x), Value::Str(y)) => x == y,
+                    (CmpOp::NotEq, Value::Str(x), Value::Str(y)) => x != y,
+                    _ => match self.compare_op(*op, &a, &b)? {
+                        Value::Bool(b) => b,
+                        other => self.quick_truthy(&other)?,
+                    },
+                };
+                if !yes {
+                    frame.ip = *target as usize;
+                }
+            }
+            Instr::InplaceName { dst, src, op } => {
+                let a = self.load_fast_or_module(frame, code, *dst as usize)?;
+                let b = self.load_fast_or_module(frame, code, *src as usize)?;
+                let r = self.inplace_op(*op, &a, &b)?;
+                self.store_fast_or_module(frame, code, *dst as usize, r);
+            }
+            Instr::InplaceNameConst { dst, k, op } => {
+                let a = self.load_fast_or_module(frame, code, *dst as usize)?;
+                let b = match code.consts.get(*k as usize) {
+                    Some(Constant::Int(x)) => Value::Int(*x),
+                    Some(Constant::Float(x)) => Value::Float(*x),
+                    Some(Constant::Str(s)) => Value::Str(Rc::new(s.clone())),
+                    Some(Constant::Bool(b)) => Value::Bool(*b),
+                    Some(Constant::None) | Some(Constant::Code(_)) | None => Value::None,
+                };
+                let r = self.inplace_op(*op, &a, &b)?;
+                self.store_fast_or_module(frame, code, *dst as usize, r);
+            }
+            Instr::GetIter => {
+                let v = frame.pop();
+                let it = self.get_iter_value(&v)?;
+                frame.push(it);
+            }
+            Instr::ForNext(target) => {
+                let nextv = if let Some(Value::Iter(it)) = frame.stack.last() {
+                    it.borrow_mut().next_value()
+                } else if let Some(Value::Instance(_)) = frame.stack.last() {
+                    let top = frame.peek();
+                    match self.try_dunder(&top, "__next__", Vec::new()) {
+                        Ok(Some(v)) => Some(v),
+                        Ok(None) => {
+                            return Err(Box::new(PyError::new(
+                                "TypeError",
+                                format!("'{}' object is not an iterator", type_name(&top)),
+                            )));
+                        }
+                        Err(e) if e.kind == "StopIteration" => None,
+                        Err(e) => return Err(Box::new(e)),
+                    }
+                } else {
+                    None
+                };
+                match nextv {
+                    Some(v) => frame.push(v),
+                    None => {
+                        frame.pop();
+                        frame.ip = *target as usize;
+                    }
+                }
+            }
+            Instr::LoadSubscrJumpFalse { target } => {
+                let idx = frame.pop();
+                let obj = frame.pop();
+                let v = if let (Value::List(l), Value::Int(i)) = (&obj, &idx) {
+                    let len = l.borrow().len() as i64;
+                    let mut k = *i;
+                    if k < 0 {
+                        k += len;
+                    }
+                    if k < 0 || k >= len {
+                        return Err(Box::new(PyError::new("IndexError", "index out of range")));
+                    }
+                    let v = l.borrow()[k as usize].clone();
+                    v
+                } else {
+                    self.get_item(&obj, &idx)?
+                };
+                let yes = match &v {
+                    Value::Bool(b) => *b,
+                    Value::Int(x) => *x != 0,
+                    Value::None => false,
+                    Value::Float(x) => *x != 0.0,
+                    Value::Str(s) => !s.is_empty(),
+                    _ => self.quick_truthy(&v)?,
+                };
+                if !yes {
+                    frame.ip = *target as usize;
+                }
+            }
+            Instr::LoadSubscr => {
+                let idx = frame.pop();
+                let obj = frame.pop();
+                let v = if let (Value::List(l), Value::Int(i)) = (&obj, &idx) {
+                    let len = l.borrow().len() as i64;
+                    let mut k = *i;
+                    if k < 0 {
+                        k += len;
+                    }
+                    if k < 0 || k >= len {
+                        return Err(Box::new(PyError::new("IndexError", "index out of range")));
+                    }
+                    let v = l.borrow()[k as usize].clone();
+                    v
+                } else {
+                    self.get_item(&obj, &idx)?
+                };
+                frame.push(v);
+            }
+            Instr::StoreSubscrFast { obj, idx } => {
+                let val = frame.pop();
+                let o = self.load_fast_or_module(frame, code, *obj as usize)?;
+                let x = self.load_fast_or_module(frame, code, *idx as usize)?;
+                if let (Value::List(l), Value::Int(i)) = (&o, &x) {
+                    let len = l.borrow().len() as i64;
+                    let mut k = *i;
+                    if k < 0 {
+                        k += len;
+                    }
+                    if k < 0 || k >= len {
+                        return Err(Box::new(PyError::new("IndexError", "index out of range")));
+                    }
+                    l.borrow_mut()[k as usize] = val;
+                } else {
+                    self.set_item(&o, &x, val)?;
+                }
+            }
+            Instr::StoreSubscr => {
+                let val = frame.pop();
+                let idx = frame.pop();
+                let obj = frame.pop();
+                if let (Value::List(l), Value::Int(i)) = (&obj, &idx) {
+                    let len = l.borrow().len() as i64;
+                    let mut k = *i;
+                    if k < 0 {
+                        k += len;
+                    }
+                    if k < 0 || k >= len {
+                        return Err(Box::new(PyError::new("IndexError", "index out of range")));
+                    }
+                    l.borrow_mut()[k as usize] = val;
+                } else {
+                    self.set_item(&obj, &idx, val)?;
+                }
+            }
+            Instr::StoreTemp(t) => {
+                let v = frame.pop();
+                let slot = *t as usize;
+                if slot < frame.temps.len() {
+                    frame.temps[slot] = v;
+                }
+            }
+            Instr::LoadTemp(t) => {
+                let slot = *t as usize;
+                let v = frame.temps.get(slot).cloned().unwrap_or(Value::None);
+                frame.push(v);
+            }
+            Instr::AppendTemp(t) => {
+                let v = frame.pop();
+                let slot = *t as usize;
+                if let Some(Value::List(list)) = frame.temps.get(slot) {
+                    list.borrow_mut().push(v);
+                } else {
+                    return Err(Box::new(PyError::new(
+                        "RuntimeError",
+                        "internal: AppendTemp on non-list",
+                    )));
+                }
+            }
+            Instr::Return => return Ok(Hot::Returned),
+            _ => return Ok(Hot::Cold),
+        }
+        Ok(Hot::Next)
+    }
+
+    /// Loads a name the compiler fused as `LocalFast`/`Module`.
+    #[inline]
+    fn load_fast_or_module(
+        &mut self,
+        frame: &mut Frame,
+        code: &CodeObject,
+        idx: usize,
+    ) -> Result<Value, Box<PyError>> {
+        if code.name_kinds[idx] == NameKind::LocalFast {
+            return match &frame.fast[idx] {
+                Some(v) => Ok(v.clone()),
+                None => Err(Box::new(PyError::new(
+                    "UnboundLocalError",
+                    format!(
+                        "cannot access local variable '{}' where it is not associated with a value",
+                        code.names[idx]
+                    ),
+                ))),
+            };
+        }
+        if frame.gen != self.globals_gen {
+            for slot in frame.fast.iter_mut() {
+                *slot = None;
+            }
+            frame.gen = self.globals_gen;
+        }
+        match &frame.fast[idx] {
+            Some(v) => Ok(v.clone()),
+            None => {
+                let name = &code.names[idx];
+                let found = self.globals.borrow().get(name).cloned();
+                match found {
+                    Some(v) => {
+                        frame.fast[idx] = Some(v.clone());
+                        Ok(v)
+                    }
+                    None => match self.builtins.get(name).cloned() {
+                        Some(v) => {
+                            frame.fast[idx] = Some(v.clone());
+                            Ok(v)
+                        }
+                        None => Err(Box::new(PyError::new(
+                            "NameError",
+                            format!("name '{name}' is not defined"),
+                        ))),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Stores a name the compiler fused as `LocalFast`/`Module`.
+    #[inline]
+    fn store_fast_or_module(&mut self, frame: &mut Frame, code: &CodeObject, idx: usize, v: Value) {
+        if code.name_kinds[idx] == NameKind::LocalFast {
+            frame.fast[idx] = Some(v);
+        } else {
+            if frame.gen != self.globals_gen {
+                for slot in frame.fast.iter_mut() {
+                    *slot = None;
+                }
+                frame.gen = self.globals_gen;
+            }
+            frame.fast[idx] = Some(v);
+            if !frame.dirty_flags[idx] {
+                frame.dirty_flags[idx] = true;
+                frame.dirty.push(idx as u32);
+            }
+        }
+    }
+
+    /// `a op= b` for the fused name superinstructions: int fast path, then
+    /// the generic in-place binary op (dunders, list/str in-place, errors).
+    #[inline]
+    fn inplace_op(&mut self, op: BinOp, a: &Value, b: &Value) -> Result<Value, Box<PyError>> {
+        if let (Value::Int(x), Value::Int(y)) = (a, b) {
+            match op {
+                BinOp::Add => match x.checked_add(*y) {
+                    Some(v) => return Ok(Value::Int(v)),
+                    None => return Err(Box::new(overflow())),
+                },
+                BinOp::Sub => match x.checked_sub(*y) {
+                    Some(v) => return Ok(Value::Int(v)),
+                    None => return Err(Box::new(overflow())),
+                },
+                BinOp::Mul => match x.checked_mul(*y) {
+                    Some(v) => return Ok(Value::Int(v)),
+                    None => return Err(Box::new(overflow())),
+                },
+                BinOp::FloorDiv => {
+                    if *y == 0 {
+                        return Err(Box::new(PyError::new(
+                            "ZeroDivisionError",
+                            "integer division or modulo by zero",
+                        )));
+                    }
+                    return Ok(Value::Int(floor_div(*x, *y)?));
+                }
+                BinOp::Mod => {
+                    if *y == 0 {
+                        return Err(Box::new(PyError::new(
+                            "ZeroDivisionError",
+                            "integer modulo by zero",
+                        )));
+                    }
+                    return Ok(Value::Int(py_mod(*x, *y)));
+                }
+                BinOp::BitOr => return Ok(Value::Int(x | y)),
+                BinOp::BitXor => return Ok(Value::Int(x ^ y)),
+                BinOp::BitAnd => return Ok(Value::Int(x & y)),
+                _ => {}
+            }
+        }
+        self.binary_op(op, a, b, true).map_err(Box::new)
     }
 
     fn exec_instr(
@@ -395,6 +1265,9 @@ impl Vm {
         code: &Rc<CodeObject>,
         instr: &Instr,
     ) -> Result<Flow, PyError> {
+        // Cold instructions are the sync points for deferred module stores
+        // (calls, class builds, container builds, ...).
+        self.flush_module_globals(frame);
         match instr {
             Instr::Const(i) => {
                 let v = match code.consts.get(*i as usize) {
@@ -407,18 +1280,109 @@ impl Vm {
                 frame.push(v);
             }
             Instr::LoadName(i) => {
-                let name = code.names[*i as usize].clone();
-                let v = self.load_name(frame, &name)?;
+                let idx = *i as usize;
+                let v = match code.name_kinds[idx] {
+                    NameKind::LocalFast => match &frame.fast[idx] {
+                        Some(v) => v.clone(),
+                        None => {
+                            let name = &code.names[idx];
+                            return Self::err(
+                                "UnboundLocalError",
+                                format!(
+                                    "cannot access local variable '{name}' where it is not associated with a value"
+                                ),
+                            );
+                        }
+                    },
+                    NameKind::Module => {
+                        if frame.gen != self.globals_gen {
+                            for slot in frame.fast.iter_mut() {
+                                *slot = None;
+                            }
+                            frame.gen = self.globals_gen;
+                        }
+                        match &frame.fast[idx] {
+                            Some(v) => v.clone(),
+                            None => {
+                                let name = &code.names[idx];
+                                let found = self.globals.borrow().get(name).cloned();
+                                match found {
+                                    Some(v) => {
+                                        frame.fast[idx] = Some(v.clone());
+                                        v
+                                    }
+                                    None => match self.builtins.get(name).cloned() {
+                                        Some(v) => {
+                                            frame.fast[idx] = Some(v.clone());
+                                            v
+                                        }
+                                        None => {
+                                            return Self::err(
+                                                "NameError",
+                                                format!("name '{name}' is not defined"),
+                                            )
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    _ => self.load_slow_name(frame, code, idx)?,
+                };
                 frame.push(v);
             }
             Instr::StoreName(i) => {
-                let name = code.names[*i as usize].clone();
+                let idx = *i as usize;
                 let v = frame.pop();
-                self.store_name(frame, &name, v)?;
+                match code.name_kinds[idx] {
+                    NameKind::LocalFast => frame.fast[idx] = Some(v),
+                    NameKind::Module => {
+                        if frame.gen != self.globals_gen {
+                            for slot in frame.fast.iter_mut() {
+                                *slot = None;
+                            }
+                            frame.gen = self.globals_gen;
+                        }
+                        frame.fast[idx] = Some(v);
+                        if !frame.dirty_flags[idx] {
+                            frame.dirty_flags[idx] = true;
+                            frame.dirty.push(idx as u32);
+                        }
+                    }
+                    _ => self.store_slow_name(frame, code, idx, v)?,
+                }
             }
             Instr::DeleteName(i) => {
-                let name = code.names[*i as usize].clone();
-                self.delete_name(frame, &name)?;
+                let idx = *i as usize;
+                match code.name_kinds[idx] {
+                    NameKind::LocalFast => {
+                        if frame.fast[idx].is_none() {
+                            let name = &code.names[idx];
+                            return Self::err(
+                                "UnboundLocalError",
+                                format!(
+                                    "cannot access local variable '{name}' where it is not associated with a value"
+                                ),
+                            );
+                        }
+                        frame.fast[idx] = None;
+                    }
+                    NameKind::Module => {
+                        let name = &code.names[idx];
+                        let was_dirty = frame.dirty_flags[idx];
+                        let removed = if was_dirty {
+                            frame.dirty_flags[idx] = false;
+                            true
+                        } else {
+                            self.globals.borrow_mut().remove(name).is_some()
+                        };
+                        frame.fast[idx] = None;
+                        if !removed {
+                            return Self::err("NameError", format!("name '{name}' is not defined"));
+                        }
+                    }
+                    _ => self.delete_slow_name(frame, code, idx)?,
+                }
             }
             Instr::Pop => {
                 frame.pop();
@@ -472,19 +1436,19 @@ impl Vm {
             }
             Instr::PopJumpIfFalse(t) => {
                 let v = frame.pop();
-                if !self.is_truthy(&v)? {
+                if !self.quick_truthy(&v)? {
                     frame.ip = *t as usize;
                 }
             }
             Instr::PopJumpIfTrue(t) => {
                 let v = frame.pop();
-                if self.is_truthy(&v)? {
+                if self.quick_truthy(&v)? {
                     frame.ip = *t as usize;
                 }
             }
             Instr::JumpIfFalseKeep(t) => {
                 let v = frame.peek();
-                if !self.is_truthy(&v)? {
+                if !self.quick_truthy(&v)? {
                     frame.ip = *t as usize;
                 } else {
                     frame.pop();
@@ -645,21 +1609,21 @@ impl Vm {
                 self.del_item(&obj, &idx)?;
             }
             Instr::LoadAttr(i) => {
-                let name = code.names[*i as usize].clone();
+                let name = &code.names[*i as usize];
                 let obj = frame.pop();
-                let v = self.get_attr(&obj, &name)?;
+                let v = self.get_attr(&obj, name)?;
                 frame.push(v);
             }
             Instr::StoreAttr(i) => {
-                let name = code.names[*i as usize].clone();
+                let name = &code.names[*i as usize];
                 let val = frame.pop();
                 let obj = frame.pop();
-                self.set_attr(&obj, &name, val)?;
+                self.set_attr(&obj, name, val)?;
             }
             Instr::DeleteAttr(i) => {
-                let name = code.names[*i as usize].clone();
+                let name = &code.names[*i as usize];
                 let obj = frame.pop();
-                self.del_attr(&obj, &name)?;
+                self.del_attr(&obj, name)?;
             }
             Instr::StoreTemp(t) => {
                 let v = frame.pop();
@@ -787,16 +1751,22 @@ impl Vm {
                 let class = Rc::new(RefCell::new(ClassData {
                     name: cname.clone(),
                     bases: base_classes,
-                    dict: HashMap::new(),
+                    dict: FastMap::default(),
                 }));
-                let ns = Rc::new(RefCell::new(HashMap::new()));
+                let ns = Rc::new(RefCell::new(FastMap::default()));
                 let parent = Self::defining_scope(frame);
                 let mut body_frame = Frame {
                     code: ccode.clone(),
                     ip: 0,
                     stack: Vec::new(),
-                    locals: ns.clone(),
+                    locals: Some(ns.clone()),
+                    fast: Vec::new(),
+                    cells: Vec::new(),
+                    scope_vars: None,
                     parent,
+                    gen: 0,
+                    dirty: Vec::new(),
+                    dirty_flags: Vec::new(),
                     temps: vec![Value::None; ccode.ntemps as usize],
                     handlers: Vec::new(),
                 };
@@ -808,6 +1778,18 @@ impl Vm {
                 class.borrow_mut().dict = dict;
                 self.known_classes.insert(cname.clone(), class.clone());
                 frame.push(Value::Class(class));
+            }
+            Instr::CompareJumpFalse { .. }
+            | Instr::LoadSubscrJumpFalse { .. }
+            | Instr::StoreSubscrFast { .. }
+            | Instr::LoadMethod(..)
+            | Instr::CallMethod { .. }
+            | Instr::InplaceName { .. }
+            | Instr::InplaceNameConst { .. } => {
+                return Self::err(
+                    "RuntimeError",
+                    "internal: fused instruction reached exec_instr".to_string(),
+                );
             }
         }
         Ok(Flow::Next)
@@ -826,6 +1808,10 @@ impl Vm {
             Value::BoundMethod(bm) => {
                 let this = bm.this.clone();
                 match &bm.kind {
+                    MethodKind::Function(Value::Function(f)) => {
+                        let f = f.clone();
+                        self.call_function_inner(&f, Some(this), args, kwargs)
+                    }
                     MethodKind::Function(fv) => {
                         let mut a = Vec::with_capacity(args.len() + 1);
                         a.push(this);
@@ -862,12 +1848,26 @@ impl Vm {
         args: Vec<Value>,
         kwargs: Vec<(String, Value)>,
     ) -> Result<Value, PyError> {
+        self.call_function_inner(f, None, args, kwargs)
+    }
+
+    /// Calls `f`, optionally binding `self_arg` to the first parameter. Binds
+    /// arguments straight into the fast slots / cells (no intermediate vec).
+    fn call_function_inner(
+        &mut self,
+        f: &Rc<Function>,
+        self_arg: Option<Value>,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+    ) -> Result<Value, PyError> {
         if self.depth >= MAX_DEPTH {
             return Self::err("RecursionError", "maximum recursion depth exceeded");
         }
         let code = f.code.clone();
         let n = code.params.len();
-        if args.len() > n {
+        let start = usize::from(self_arg.is_some());
+        let given = start + args.len();
+        if given > n {
             return Self::err(
                 "TypeError",
                 format!(
@@ -875,62 +1875,153 @@ impl Vm {
                     code.name,
                     n,
                     if n == 1 { "" } else { "s" },
-                    args.len()
+                    given
                 ),
             );
         }
-        let mut locals: HashMap<String, Value> = HashMap::new();
-        let mut positional = args.into_iter();
-        for p in code.params.iter() {
-            if let Some(v) = positional.next() {
-                locals.insert(p.clone(), v);
+
+        // Fast slots and closure cells are sized by the code's name table.
+        let mut need_cells = false;
+        let mut has_local_cells = false;
+        let mut need_fast = false;
+        for kind in &code.name_kinds {
+            match kind {
+                NameKind::LocalFast => need_fast = true,
+                NameKind::LocalCell => {
+                    need_cells = true;
+                    has_local_cells = true;
+                }
+                NameKind::Nonlocal | NameKind::Free => need_cells = true,
+                NameKind::Module | NameKind::Class | NameKind::Global => {}
             }
         }
+        if code
+            .param_indices
+            .iter()
+            .any(|pi| code.name_kinds[*pi as usize] != NameKind::LocalCell)
+        {
+            need_fast = true;
+        }
+        let names_len = code.names.len();
+        let mut fast: Vec<Option<Value>> = if need_fast {
+            match self.pool_fast.pop() {
+                Some(mut v) => {
+                    v.clear();
+                    v.resize(names_len, None);
+                    v
+                }
+                None => vec![None; names_len],
+            }
+        } else {
+            Vec::new()
+        };
+        let mut cells: Vec<Option<Cell>> = if need_cells {
+            vec![None; names_len]
+        } else {
+            Vec::new()
+        };
+        let mut scope_vars: Option<ScopeVars> = None;
+        if has_local_cells {
+            let mut vars: FastMap<String, Cell> = FastMap::default();
+            for (idx, kind) in code.name_kinds.iter().enumerate() {
+                if *kind == NameKind::LocalCell {
+                    let cell: Cell = Rc::new(RefCell::new(None));
+                    cells[idx] = Some(cell.clone());
+                    vars.insert(code.names[idx].clone(), cell);
+                }
+            }
+            scope_vars = Some(Rc::new(RefCell::new(vars)));
+        }
+
+        if let Some(sv) = self_arg {
+            set_param(&mut fast, &mut cells, &code, 0, sv);
+        }
+        for (i, v) in args.into_iter().enumerate() {
+            set_param(&mut fast, &mut cells, &code, start + i, v);
+        }
         for (k, v) in kwargs {
-            if !code.params.iter().any(|p| p == &k) {
-                return Self::err(
-                    "TypeError",
-                    format!("{}() got an unexpected keyword argument '{k}'", code.name),
-                );
+            match code.params.iter().position(|p| p == &k) {
+                Some(slot) => {
+                    if param_bound(&fast, &cells, &code, slot) {
+                        return Self::err(
+                            "TypeError",
+                            format!("{}() got multiple values for argument '{k}'", code.name),
+                        );
+                    }
+                    set_param(&mut fast, &mut cells, &code, slot, v);
+                }
+                None => {
+                    return Self::err(
+                        "TypeError",
+                        format!("{}() got an unexpected keyword argument '{k}'", code.name),
+                    );
+                }
             }
-            if locals.contains_key(&k) {
-                return Self::err(
-                    "TypeError",
-                    format!("{}() got multiple values for argument '{k}'", code.name),
-                );
-            }
-            locals.insert(k, v);
         }
         let nd = f.defaults.len();
         let first_default = n.saturating_sub(nd);
-        for (i, p) in code.params.iter().enumerate() {
-            if !locals.contains_key(p) {
-                if i >= first_default && i - first_default < nd {
-                    locals.insert(p.clone(), f.defaults[i - first_default].clone());
+        for slot in 0..n {
+            if !param_bound(&fast, &cells, &code, slot) {
+                if slot >= first_default && slot - first_default < nd {
+                    let v = f.defaults[slot - first_default].clone();
+                    set_param(&mut fast, &mut cells, &code, slot, v);
                 } else {
                     return Self::err(
                         "TypeError",
                         format!(
-                            "{}() missing required positional argument: '{p}'",
-                            code.name
+                            "{}() missing required positional argument: '{}'",
+                            code.name, code.params[slot]
                         ),
                     );
                 }
             }
         }
         let ntemps = code.ntemps as usize;
+        let temps = match self.pool_temps.pop() {
+            Some(mut v) => {
+                v.clear();
+                v.resize(ntemps, Value::None);
+                v
+            }
+            None => vec![Value::None; ntemps],
+        };
+        let stack = match self.pool_stack.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(8),
+        };
         let mut frame = Frame {
             code,
             ip: 0,
-            stack: Vec::new(),
-            locals: Rc::new(RefCell::new(locals)),
+            stack,
+            locals: None,
+            fast,
+            cells,
+            scope_vars,
             parent: f.closure.clone(),
-            temps: vec![Value::None; ntemps],
+            gen: 0,
+            dirty: Vec::new(),
+            dirty_flags: Vec::new(),
+            temps,
             handlers: Vec::new(),
         };
         self.depth += 1;
         let res = self.execute_frame(&mut frame);
         self.depth -= 1;
+        frame.fast.clear();
+        frame.temps.clear();
+        frame.stack.clear();
+        if frame.fast.capacity() > 0 && self.pool_fast.len() < 8 {
+            self.pool_fast.push(std::mem::take(&mut frame.fast));
+        }
+        if frame.temps.capacity() > 0 && self.pool_temps.len() < 8 {
+            self.pool_temps.push(std::mem::take(&mut frame.temps));
+        }
+        if self.pool_stack.len() < 8 {
+            self.pool_stack.push(std::mem::take(&mut frame.stack));
+        }
         res
     }
 
@@ -950,11 +2041,18 @@ impl Vm {
     ) -> Result<Value, PyError> {
         let inst = Value::Instance(Rc::new(RefCell::new(InstanceData {
             class: class.clone(),
-            attrs: HashMap::new(),
+            attrs: FastMap::default(),
         })));
         if let Some(init) = self.class_attr(class, "__init__") {
-            let bound = bind_attr(inst.clone(), init);
-            self.call_value(&bound, args, kwargs)?;
+            match init {
+                Value::Function(f) => {
+                    self.call_function_inner(&f, Some(inst.clone()), args, kwargs)?;
+                }
+                other => {
+                    let bound = bind_attr(inst.clone(), other);
+                    self.call_value(&bound, args, kwargs)?;
+                }
+            }
         } else if self.is_exception_class(class) {
             if let Value::Instance(i) = &inst {
                 i.borrow_mut()
@@ -1066,7 +2164,7 @@ impl Vm {
                 let cls = self.ext_class("object");
                 Ok(Value::Instance(Rc::new(RefCell::new(InstanceData {
                     class: cls,
-                    attrs: HashMap::new(),
+                    attrs: FastMap::default(),
                 }))))
             }
             _ if builtins::is_exception_type(name) => {
@@ -1415,7 +2513,7 @@ impl Vm {
         if step == 0 {
             return Self::err("ValueError", "range() arg 3 must not be zero");
         }
-        Ok(Value::Range(start, stop, step))
+        Ok(Value::Range(Rc::new(RangeVal { start, stop, step })))
     }
 
     fn build_slice(
@@ -1483,7 +2581,7 @@ impl Vm {
             }
             _ => return Self::err("TypeError", "type() argument 2 must be tuple"),
         }
-        let mut dict = HashMap::new();
+        let mut dict: FastMap<String, Value> = FastMap::default();
         match &args[2] {
             Value::Dict(d) => {
                 for (k, v) in d.borrow().entries.iter() {
@@ -1504,6 +2602,19 @@ impl Vm {
     }
 }
 impl Vm {
+    #[inline]
+    fn quick_truthy(&mut self, v: &Value) -> Result<bool, PyError> {
+        Ok(match v {
+            Value::Bool(b) => *b,
+            Value::None => false,
+            Value::Int(i) => *i != 0,
+            Value::Float(x) => *x != 0.0,
+            Value::Str(s) => !s.is_empty(),
+            Value::Instance(_) => self.is_truthy(v)?,
+            other => truthy(other),
+        })
+    }
+
     pub(crate) fn is_truthy(&mut self, v: &Value) -> Result<bool, PyError> {
         if matches!(v, Value::Instance(_)) {
             if let Some(r) = self.try_dunder(v, "__bool__", Vec::new())? {
@@ -1535,6 +2646,17 @@ impl Vm {
     }
 
     fn unary_op(&mut self, op: UnOp, v: &Value) -> Result<Value, PyError> {
+        match (op, v) {
+            (UnOp::Neg, Value::Int(i)) => {
+                return match i.checked_neg() {
+                    Some(n) => Ok(Value::Int(n)),
+                    None => Err(overflow()),
+                }
+            }
+            (UnOp::Neg, Value::Float(x)) => return Ok(Value::Float(-x)),
+            (UnOp::Not, Value::Bool(b)) => return Ok(Value::Bool(!b)),
+            _ => {}
+        }
         match op {
             UnOp::Not => Ok(Value::Bool(!self.is_truthy(v)?)),
             UnOp::Neg => match v {
@@ -1593,6 +2715,57 @@ impl Vm {
         b: &Value,
         inplace: bool,
     ) -> Result<Value, PyError> {
+        // Fast path: int op int needs no dunder dispatch or type checks.
+        if let (Value::Int(x), Value::Int(y)) = (a, b) {
+            match op {
+                BinOp::Add => return int_result(x.checked_add(*y)),
+                BinOp::Sub => return int_result(x.checked_sub(*y)),
+                BinOp::Mul => return int_result(x.checked_mul(*y)),
+                BinOp::Div => {
+                    if *y == 0 {
+                        return Self::err("ZeroDivisionError", "division by zero");
+                    }
+                    return Ok(Value::Float(*x as f64 / *y as f64));
+                }
+                BinOp::FloorDiv => {
+                    if *y == 0 {
+                        return Self::err(
+                            "ZeroDivisionError",
+                            "integer division or modulo by zero",
+                        );
+                    }
+                    return Ok(Value::Int(floor_div(*x, *y)?));
+                }
+                BinOp::Mod => {
+                    if *y == 0 {
+                        return Self::err("ZeroDivisionError", "integer modulo by zero");
+                    }
+                    return Ok(Value::Int(py_mod(*x, *y)));
+                }
+                BinOp::BitOr => return Ok(Value::Int(x | y)),
+                BinOp::BitXor => return Ok(Value::Int(x ^ y)),
+                BinOp::BitAnd => return Ok(Value::Int(x & y)),
+                BinOp::Shl => {
+                    if *y < 0 {
+                        return Self::err("ValueError", "negative shift count");
+                    }
+                    return match x.checked_shl(*y as u32) {
+                        Some(v) => Ok(Value::Int(v)),
+                        None => Err(overflow()),
+                    };
+                }
+                BinOp::Shr => {
+                    if *y < 0 {
+                        return Self::err("ValueError", "negative shift count");
+                    }
+                    if *y >= 64 {
+                        return Ok(Value::Int(if *x < 0 { -1 } else { 0 }));
+                    }
+                    return Ok(Value::Int(x >> y));
+                }
+                BinOp::Pow => {}
+            }
+        }
         let dunder = match op {
             BinOp::Add => "__add__",
             BinOp::Sub => "__sub__",
@@ -1914,6 +3087,19 @@ impl Vm {
     }
 
     pub(crate) fn compare_op(&mut self, op: CmpOp, a: &Value, b: &Value) -> Result<Value, PyError> {
+        match (op, a, b) {
+            (CmpOp::Eq, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x == y)),
+            (CmpOp::NotEq, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x != y)),
+            (CmpOp::Lt, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x < y)),
+            (CmpOp::Gt, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x > y)),
+            (CmpOp::LtEq, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x <= y)),
+            (CmpOp::GtEq, Value::Int(x), Value::Int(y)) => return Ok(Value::Bool(x >= y)),
+            (CmpOp::Eq, Value::Bool(x), Value::Bool(y)) => return Ok(Value::Bool(x == y)),
+            (CmpOp::NotEq, Value::Bool(x), Value::Bool(y)) => return Ok(Value::Bool(x != y)),
+            (CmpOp::Eq, Value::Str(x), Value::Str(y)) => return Ok(Value::Bool(x == y)),
+            (CmpOp::NotEq, Value::Str(x), Value::Str(y)) => return Ok(Value::Bool(x != y)),
+            _ => {}
+        }
         let res = match op {
             CmpOp::Eq => self.values_equal(a, b)?,
             CmpOp::NotEq => !self.values_equal(a, b)?,
@@ -2324,8 +3510,8 @@ impl Vm {
                     None => Self::err("KeyError", to_repr(index)),
                 }
             }
-            Value::Range(a, b, step) => {
-                let n = range_len(*a, *b, *step);
+            Value::Range(r) => {
+                let n = range_len(r.start, r.stop, r.step);
                 match index {
                     Value::Slice(sl) => {
                         // Same arithmetic as CPython's range slicing: the
@@ -2333,15 +3519,15 @@ impl Vm {
                         // mapped back through the range's own start/step.
                         let len = n.max(0) as usize;
                         let (start_idx, stop_idx, stride) = slice_bounds(sl, len)?;
-                        Ok(Value::Range(
-                            *a + start_idx * *step,
-                            *a + stop_idx * *step,
-                            *step * stride,
-                        ))
+                        Ok(Value::Range(Rc::new(RangeVal {
+                            start: r.start + start_idx * r.step,
+                            stop: r.start + stop_idx * r.step,
+                            step: r.step * stride,
+                        })))
                     }
                     _ => {
                         let i = normalize_index(index, n.max(0) as usize)?;
-                        Ok(Value::Int(*a + i as i64 * *step))
+                        Ok(Value::Int(r.start + i as i64 * r.step))
                     }
                 }
             }
@@ -2501,6 +3687,37 @@ impl Vm {
         }
     }
 
+    /// Resolution for `LoadMethod`: returns `(receiver, callable)`. The
+    /// receiver is `Some` when the attribute is an unbound class function
+    /// that must be called with the object as `self`.
+    fn get_method(&mut self, obj: &Value, name: &str) -> Result<(Option<Value>, Value), PyError> {
+        if let Value::Instance(inst) = obj {
+            let (direct, cls) = {
+                let b = inst.borrow();
+                (b.attrs.get(name).cloned(), b.class.clone())
+            };
+            if let Some(v) = direct {
+                return Ok((None, v));
+            }
+            if let Some(attr) = self.class_attr(&cls, name) {
+                if matches!(attr, Value::Function(_)) {
+                    return Ok((Some(obj.clone()), attr));
+                }
+                return Ok((None, attr));
+            }
+            if name == "__class__" {
+                return Ok((None, Value::Class(cls)));
+            }
+            let cname = cls.borrow().name.clone();
+            return Self::err(
+                "AttributeError",
+                format!("'{cname}' object has no attribute '{name}'"),
+            );
+        }
+        let v = self.get_attr(obj, name)?;
+        Ok((None, v))
+    }
+
     pub(crate) fn get_attr(&mut self, obj: &Value, name: &str) -> Result<Value, PyError> {
         match obj {
             Value::Instance(inst) => {
@@ -2563,10 +3780,10 @@ impl Vm {
                     format!("'{}' object has no attribute '{name}'", e.kind),
                 ),
             },
-            Value::Range(a, b, c) => match name {
-                "start" => Ok(Value::Int(*a)),
-                "stop" => Ok(Value::Int(*b)),
-                "step" => Ok(Value::Int(*c)),
+            Value::Range(r) => match name {
+                "start" => Ok(Value::Int(r.start)),
+                "stop" => Ok(Value::Int(r.stop)),
+                "step" => Ok(Value::Int(r.step)),
                 _ => Self::err(
                     "AttributeError",
                     format!("'range' object has no attribute '{name}'"),
@@ -2748,11 +3965,11 @@ impl Vm {
                         }
                         items[idx as usize].clone()
                     }
-                    Value::Range(a, b, c) => {
+                    Value::Range(r) => {
                         let mut idx: i64 = k.parse().map_err(|_| {
                             PyError::new("TypeError", "range indices must be integers")
                         })?;
-                        let n = range_len(*a, *b, *c);
+                        let n = range_len(r.start, r.stop, r.step);
                         if idx < 0 {
                             idx += n;
                         }
@@ -2762,7 +3979,7 @@ impl Vm {
                                 "range object index out of range",
                             ));
                         }
-                        Value::Int(*a + idx * *c)
+                        Value::Int(r.start + idx * r.step)
                     }
                     other => {
                         return Err(PyError::new(

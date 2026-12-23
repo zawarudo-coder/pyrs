@@ -37,6 +37,7 @@ pub struct Compiler {
     locals: HashSet<String>,
     globals: HashSet<String>,
     nonlocals: HashSet<String>,
+    captured: HashSet<String>,
     is_module: bool,
     is_class_body: bool,
     code: Vec<Instr>,
@@ -85,6 +86,7 @@ impl Compiler {
             locals,
             globals,
             nonlocals,
+            captured: HashSet::new(),
             is_module,
             is_class_body,
             code: Vec::new(),
@@ -101,10 +103,46 @@ impl Compiler {
         }
     }
 
-    fn finish(self) -> Rc<CodeObject> {
+    fn finish(mut self) -> Rc<CodeObject> {
+        // Parameters are always part of `names` (even when unused in the body).
+        for p in self.params.clone() {
+            self.name_idx(&p);
+        }
+        let name_kinds: Vec<NameKind> = self
+            .names
+            .iter()
+            .map(|n| {
+                if self.is_module {
+                    NameKind::Module
+                } else if self.is_class_body {
+                    NameKind::Class
+                } else if self.globals.contains(n) {
+                    NameKind::Global
+                } else if self.nonlocals.contains(n) {
+                    NameKind::Nonlocal
+                } else if self.locals.contains(n) {
+                    if self.captured.contains(n) {
+                        NameKind::LocalCell
+                    } else {
+                        NameKind::LocalFast
+                    }
+                } else {
+                    NameKind::Free
+                }
+            })
+            .collect();
+        let kinds_for_peephole = name_kinds.clone();
+        self.peephole(&kinds_for_peephole);
+        let param_indices: Vec<u32> = self
+            .params
+            .iter()
+            .map(|p| self.name_map.get(p).copied().unwrap_or(0))
+            .collect();
         Rc::new(CodeObject {
             name: self.name,
             params: self.params,
+            param_indices,
+            name_kinds,
             ntemps: self.ntemps,
             locals: self.locals,
             globals: self.globals,
@@ -116,6 +154,125 @@ impl Compiler {
             consts: self.consts,
             names: self.names,
         })
+    }
+
+    /// Rewrites hot instruction windows into superinstructions. Any window a
+    /// jump points into is left alone so control flow stays exact.
+    fn peephole(&mut self, kinds: &[NameKind]) {
+        loop {
+            let n = self.code.len();
+            let mut fused = false;
+            let mut i = 0;
+            while i < n && !fused {
+                if i + 1 < n {
+                    if let (Instr::Compare(op), Instr::PopJumpIfFalse(t)) =
+                        (&self.code[i], &self.code[i + 1])
+                    {
+                        let (op, t) = (*op, *t);
+                        if !self.jumps_into_window(i, i + 2) {
+                            let target = if (t as usize) >= i + 2 { t - 1 } else { t };
+                            self.replace_window(i, 2, Instr::CompareJumpFalse { op, target });
+                            fused = true;
+                            break;
+                        }
+                    }
+                    if let (Instr::LoadSubscr, Instr::PopJumpIfFalse(t)) =
+                        (&self.code[i], &self.code[i + 1])
+                    {
+                        let t = *t;
+                        if !self.jumps_into_window(i, i + 2) {
+                            let target = if (t as usize) >= i + 2 { t - 1 } else { t };
+                            self.replace_window(i, 2, Instr::LoadSubscrJumpFalse { target });
+                            fused = true;
+                            break;
+                        }
+                    }
+                }
+                if i + 3 < n {
+                    match (
+                        &self.code[i],
+                        &self.code[i + 1],
+                        &self.code[i + 2],
+                        &self.code[i + 3],
+                    ) {
+                        (
+                            Instr::LoadName(d1),
+                            Instr::LoadName(src),
+                            Instr::Inplace(op),
+                            Instr::StoreName(d2),
+                        ) if d1 == d2 && fast_kind(kinds, *d1) && fast_kind(kinds, *src) => {
+                            let (d, src, op) = (*d1, *src, *op);
+                            if !self.jumps_into_window(i, i + 4) {
+                                self.replace_window(i, 4, Instr::InplaceName { dst: d, src, op });
+                                fused = true;
+                                break;
+                            }
+                        }
+                        (
+                            Instr::LoadName(d1),
+                            Instr::Const(k),
+                            Instr::Inplace(op),
+                            Instr::StoreName(d2),
+                        ) if d1 == d2 && fast_kind(kinds, *d1) => {
+                            let (d, k, op) = (*d1, *k, *op);
+                            if !self.jumps_into_window(i, i + 4) {
+                                self.replace_window(
+                                    i,
+                                    4,
+                                    Instr::InplaceNameConst { dst: d, k, op },
+                                );
+                                fused = true;
+                                break;
+                            }
+                        }
+                        (
+                            Instr::LoadName(obj),
+                            Instr::LoadName(idx),
+                            Instr::Rot3,
+                            Instr::StoreSubscr,
+                        ) if fast_kind(kinds, *obj) && fast_kind(kinds, *idx) => {
+                            let (obj, idx) = (*obj, *idx);
+                            if !self.jumps_into_window(i, i + 4) {
+                                self.replace_window(i, 4, Instr::StoreSubscrFast { obj, idx });
+                                fused = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if !fused {
+                break;
+            }
+        }
+    }
+
+    /// A jump to the window's first instruction is fine (the fused
+    /// instruction does the same work); a jump into its interior is not.
+    fn jumps_into_window(&self, start: usize, end: usize) -> bool {
+        self.code.iter().any(|instr| match jump_target(instr) {
+            Some(t) => {
+                let t = t as usize;
+                t > start && t < end
+            }
+            None => false,
+        })
+    }
+
+    fn replace_window(&mut self, at: usize, len: usize, new_instr: Instr) {
+        for instr in self.code.iter_mut() {
+            if let Some(t) = jump_target_mut(instr) {
+                let tv = *t as usize;
+                if tv >= at + len {
+                    *t = (tv - (len - 1)) as u32;
+                }
+            }
+        }
+        self.code.splice(at..at + len, std::iter::once(new_instr));
+        let line = self.lines[at];
+        self.lines.splice(at..at + len, std::iter::once(line));
     }
 
     // ---- emission helpers ----------------------------------------------
@@ -186,6 +343,15 @@ impl Compiler {
     ) -> Result<Rc<CodeObject>, String> {
         let (locals, globals, nonlocals) = scan_scope(params, body)?;
         let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut captured = HashSet::new();
+        if !is_class_body {
+            // A local becomes a cell when any nested scope mentions its name.
+            for n in names_used_in_nested_scopes(body) {
+                if locals.contains(&n) {
+                    captured.insert(n);
+                }
+            }
+        }
         let mut c = Compiler::new(
             name,
             param_names,
@@ -195,6 +361,7 @@ impl Compiler {
             false,
             is_class_body,
         );
+        c.captured = captured;
         c.compile_stmts(body)?;
         c.cur_line = body.last().map(|s| s.line).unwrap_or(c.cur_line);
         let none = c.add_const(Constant::None);
@@ -829,7 +996,21 @@ impl Compiler {
                 self.patch_jump(jend, end);
             }
             Expr::Call { func, args, kwargs } => {
-                self.compile_expr(func)?;
+                // `obj.method(...)` resolves the method before the arguments
+                // are evaluated (as CPython does) and skips building a bound
+                // method object.
+                let is_method = match func.as_ref() {
+                    Expr::Attr { obj, name } => {
+                        self.compile_expr(obj)?;
+                        let ni = self.name_idx(name);
+                        self.emit(Instr::LoadMethod(ni));
+                        true
+                    }
+                    other => {
+                        self.compile_expr(other)?;
+                        false
+                    }
+                };
                 for a in args {
                     if matches!(a, Expr::Starred(_)) {
                         return Err(format!(
@@ -844,10 +1025,17 @@ impl Compiler {
                     self.compile_expr(v)?;
                     kwnames.push(self.name_idx(name));
                 }
-                self.emit(Instr::Call {
-                    argc: args.len() as u32,
-                    kwnames,
-                });
+                if is_method {
+                    self.emit(Instr::CallMethod {
+                        argc: args.len() as u32,
+                        kwnames,
+                    });
+                } else {
+                    self.emit(Instr::Call {
+                        argc: args.len() as u32,
+                        kwnames,
+                    });
+                }
             }
             Expr::Attr { obj, name } => {
                 self.compile_expr(obj)?;
@@ -924,6 +1112,28 @@ impl Compiler {
             false,
             false,
         );
+        // Locals referenced by lambdas / nested comprehensions inside this
+        // comprehension are closure cells too.
+        let mut nested = HashSet::new();
+        match kind {
+            CompKind::List(e) | CompKind::Set(e) => scan_nested_expr(e, &mut nested),
+            CompKind::Dict(k, v) => {
+                scan_nested_expr(k, &mut nested);
+                scan_nested_expr(v, &mut nested);
+            }
+        }
+        for cl in clauses {
+            scan_nested_expr(&cl.target, &mut nested);
+            scan_nested_expr(&cl.iter, &mut nested);
+            for cond in &cl.conds {
+                scan_nested_expr(cond, &mut nested);
+            }
+        }
+        let captured: HashSet<String> = nested
+            .into_iter()
+            .filter(|n| c.locals.contains(n))
+            .collect();
+        c.captured = captured;
         let t0 = c.alloc_temp()?;
         c.emit(Instr::BuildList(0));
         c.emit(Instr::StoreTemp(t0));
@@ -1152,4 +1362,465 @@ fn scan_stmt(
         _ => {}
     }
     Ok(())
+}
+
+/// Every identifier mentioned inside nested function / class / lambda /
+/// comprehension scopes of `body` (conservative superset).
+fn names_used_in_nested_scopes(body: &[Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for s in body {
+        scan_nested_stmt(s, &mut out);
+    }
+    out
+}
+
+fn scan_nested_clause(c: &CompClause, out: &mut HashSet<String>) {
+    collect_all_expr(&c.target, out);
+    collect_all_expr(&c.iter, out);
+    for cond in &c.conds {
+        collect_all_expr(cond, out);
+    }
+}
+
+/// Walks this scope's own statements, descending into nested scopes only to
+/// collect the names they use (which marks outer locals as captured).
+fn scan_nested_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match &s.kind {
+        StmtKind::Expr(e) => scan_nested_expr(e, out),
+        StmtKind::Assign { targets, value } => {
+            for t in targets {
+                scan_nested_expr(t, out);
+            }
+            scan_nested_expr(value, out);
+        }
+        StmtKind::AugAssign { target, value, .. } => {
+            scan_nested_expr(target, out);
+            scan_nested_expr(value, out);
+        }
+        StmtKind::If { test, body, orelse } => {
+            scan_nested_expr(test, out);
+            for st in body {
+                scan_nested_stmt(st, out);
+            }
+            for st in orelse {
+                scan_nested_stmt(st, out);
+            }
+        }
+        StmtKind::While { test, body, orelse } => {
+            scan_nested_expr(test, out);
+            for st in body {
+                scan_nested_stmt(st, out);
+            }
+            for st in orelse {
+                scan_nested_stmt(st, out);
+            }
+        }
+        StmtKind::For {
+            target,
+            iter,
+            body,
+            orelse,
+        } => {
+            scan_nested_expr(target, out);
+            scan_nested_expr(iter, out);
+            for st in body {
+                scan_nested_stmt(st, out);
+            }
+            for st in orelse {
+                scan_nested_stmt(st, out);
+            }
+        }
+        StmtKind::Def { params, body, .. } => {
+            for p in params {
+                if let Some(d) = &p.default {
+                    scan_nested_expr(d, out);
+                }
+            }
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::Class { bases, body, .. } => {
+            for b in bases {
+                scan_nested_expr(b, out);
+            }
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Raise(Some(e)) => scan_nested_expr(e, out),
+        StmtKind::Return(None)
+        | StmtKind::Raise(None)
+        | StmtKind::Pass
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_) => {}
+        StmtKind::Delete(es) => {
+            for e in es {
+                scan_nested_expr(e, out);
+            }
+        }
+        StmtKind::Assert { test, msg } => {
+            scan_nested_expr(test, out);
+            if let Some(m) = msg {
+                scan_nested_expr(m, out);
+            }
+        }
+        StmtKind::Try {
+            body,
+            handlers,
+            orelse,
+            finalbody,
+        } => {
+            for st in body {
+                scan_nested_stmt(st, out);
+            }
+            for h in handlers {
+                if let Some(t) = &h.typ {
+                    scan_nested_expr(t, out);
+                }
+                for st in &h.body {
+                    scan_nested_stmt(st, out);
+                }
+            }
+            for st in orelse {
+                scan_nested_stmt(st, out);
+            }
+            for st in finalbody {
+                scan_nested_stmt(st, out);
+            }
+        }
+    }
+}
+
+fn scan_nested_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::None
+        | Expr::Name(_) => {}
+        Expr::List(es) | Expr::Tuple(es) | Expr::Set(es) => {
+            for x in es {
+                scan_nested_expr(x, out);
+            }
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                scan_nested_expr(k, out);
+                scan_nested_expr(v, out);
+            }
+        }
+        Expr::Unary { operand, .. } => scan_nested_expr(operand, out),
+        Expr::Binary { left, right, .. } => {
+            scan_nested_expr(left, out);
+            scan_nested_expr(right, out);
+        }
+        Expr::BoolOp { values, .. } => {
+            for v in values {
+                scan_nested_expr(v, out);
+            }
+        }
+        Expr::Compare {
+            left, comparators, ..
+        } => {
+            scan_nested_expr(left, out);
+            for c in comparators {
+                scan_nested_expr(c, out);
+            }
+        }
+        Expr::Ternary { test, then, orelse } => {
+            scan_nested_expr(test, out);
+            scan_nested_expr(then, out);
+            scan_nested_expr(orelse, out);
+        }
+        Expr::Call { func, args, kwargs } => {
+            scan_nested_expr(func, out);
+            for a in args {
+                scan_nested_expr(a, out);
+            }
+            for (_, v) in kwargs {
+                scan_nested_expr(v, out);
+            }
+        }
+        Expr::Attr { obj, .. } => scan_nested_expr(obj, out),
+        Expr::Subscript { obj, index } => {
+            scan_nested_expr(obj, out);
+            scan_nested_expr(index, out);
+        }
+        Expr::Slice { start, stop, step } => {
+            for x in [start, stop, step].into_iter().flatten() {
+                scan_nested_expr(x, out);
+            }
+        }
+        Expr::Starred(inner) => scan_nested_expr(inner, out),
+        Expr::Lambda { params, body } => {
+            for p in params {
+                if let Some(d) = &p.default {
+                    scan_nested_expr(d, out);
+                }
+            }
+            collect_all_expr(body, out);
+        }
+        Expr::ListComp { elt, clauses } | Expr::SetComp { elt, clauses } => {
+            collect_all_expr(elt, out);
+            for c in clauses {
+                scan_nested_clause(c, out);
+            }
+        }
+        Expr::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            collect_all_expr(key, out);
+            collect_all_expr(value, out);
+            for c in clauses {
+                scan_nested_clause(c, out);
+            }
+        }
+    }
+}
+
+fn collect_all_clause(c: &CompClause, out: &mut HashSet<String>) {
+    collect_all_expr(&c.target, out);
+    collect_all_expr(&c.iter, out);
+    for cond in &c.conds {
+        collect_all_expr(cond, out);
+    }
+}
+
+fn collect_all_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match &s.kind {
+        StmtKind::Expr(e) => collect_all_expr(e, out),
+        StmtKind::Assign { targets, value } => {
+            for t in targets {
+                collect_all_expr(t, out);
+            }
+            collect_all_expr(value, out);
+        }
+        StmtKind::AugAssign { target, value, .. } => {
+            collect_all_expr(target, out);
+            collect_all_expr(value, out);
+        }
+        StmtKind::If { test, body, orelse } => {
+            collect_all_expr(test, out);
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+            for st in orelse {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::While { test, body, orelse } => {
+            collect_all_expr(test, out);
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+            for st in orelse {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::For {
+            target,
+            iter,
+            body,
+            orelse,
+        } => {
+            collect_all_expr(target, out);
+            collect_all_expr(iter, out);
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+            for st in orelse {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::Def { params, body, .. } => {
+            for p in params {
+                if let Some(d) = &p.default {
+                    collect_all_expr(d, out);
+                }
+            }
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::Class { bases, body, .. } => {
+            for b in bases {
+                collect_all_expr(b, out);
+            }
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Raise(Some(e)) => collect_all_expr(e, out),
+        StmtKind::Return(None)
+        | StmtKind::Raise(None)
+        | StmtKind::Pass
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Global(_)
+        | StmtKind::Nonlocal(_) => {}
+        StmtKind::Delete(es) => {
+            for e in es {
+                collect_all_expr(e, out);
+            }
+        }
+        StmtKind::Assert { test, msg } => {
+            collect_all_expr(test, out);
+            if let Some(m) = msg {
+                collect_all_expr(m, out);
+            }
+        }
+        StmtKind::Try {
+            body,
+            handlers,
+            orelse,
+            finalbody,
+        } => {
+            for st in body {
+                collect_all_stmt(st, out);
+            }
+            for h in handlers {
+                if let Some(t) = &h.typ {
+                    collect_all_expr(t, out);
+                }
+                for st in &h.body {
+                    collect_all_stmt(st, out);
+                }
+            }
+            for st in orelse {
+                collect_all_stmt(st, out);
+            }
+            for st in finalbody {
+                collect_all_stmt(st, out);
+            }
+        }
+    }
+}
+
+fn collect_all_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Name(n) => {
+            out.insert(n.clone());
+        }
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::None => {}
+        Expr::List(es) | Expr::Tuple(es) | Expr::Set(es) => {
+            for x in es {
+                collect_all_expr(x, out);
+            }
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                collect_all_expr(k, out);
+                collect_all_expr(v, out);
+            }
+        }
+        Expr::Unary { operand, .. } => collect_all_expr(operand, out),
+        Expr::Binary { left, right, .. } => {
+            collect_all_expr(left, out);
+            collect_all_expr(right, out);
+        }
+        Expr::BoolOp { values, .. } => {
+            for v in values {
+                collect_all_expr(v, out);
+            }
+        }
+        Expr::Compare {
+            left, comparators, ..
+        } => {
+            collect_all_expr(left, out);
+            for c in comparators {
+                collect_all_expr(c, out);
+            }
+        }
+        Expr::Ternary { test, then, orelse } => {
+            collect_all_expr(test, out);
+            collect_all_expr(then, out);
+            collect_all_expr(orelse, out);
+        }
+        Expr::Call { func, args, kwargs } => {
+            collect_all_expr(func, out);
+            for a in args {
+                collect_all_expr(a, out);
+            }
+            for (_, v) in kwargs {
+                collect_all_expr(v, out);
+            }
+        }
+        Expr::Attr { obj, .. } => collect_all_expr(obj, out),
+        Expr::Subscript { obj, index } => {
+            collect_all_expr(obj, out);
+            collect_all_expr(index, out);
+        }
+        Expr::Slice { start, stop, step } => {
+            for x in [start, stop, step].into_iter().flatten() {
+                collect_all_expr(x, out);
+            }
+        }
+        Expr::Starred(inner) => collect_all_expr(inner, out),
+        Expr::Lambda { params, body } => {
+            for p in params {
+                if let Some(d) = &p.default {
+                    collect_all_expr(d, out);
+                }
+            }
+            collect_all_expr(body, out);
+        }
+        Expr::ListComp { elt, clauses } | Expr::SetComp { elt, clauses } => {
+            collect_all_expr(elt, out);
+            for c in clauses {
+                collect_all_clause(c, out);
+            }
+        }
+        Expr::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            collect_all_expr(key, out);
+            collect_all_expr(value, out);
+            for c in clauses {
+                collect_all_clause(c, out);
+            }
+        }
+    }
+}
+
+fn fast_kind(kinds: &[NameKind], idx: u32) -> bool {
+    matches!(
+        kinds.get(idx as usize),
+        Some(NameKind::LocalFast) | Some(NameKind::Module)
+    )
+}
+
+fn jump_target(instr: &Instr) -> Option<u32> {
+    match instr {
+        Instr::Jump(t)
+        | Instr::PopJumpIfFalse(t)
+        | Instr::PopJumpIfTrue(t)
+        | Instr::JumpIfFalseKeep(t)
+        | Instr::ForNext(t)
+        | Instr::SetupTry(t)
+        | Instr::LoadSubscrJumpFalse { target: t }
+        | Instr::CompareJumpFalse { target: t, .. } => Some(*t),
+        _ => None,
+    }
+}
+
+fn jump_target_mut(instr: &mut Instr) -> Option<&mut u32> {
+    match instr {
+        Instr::Jump(t)
+        | Instr::PopJumpIfFalse(t)
+        | Instr::PopJumpIfTrue(t)
+        | Instr::JumpIfFalseKeep(t)
+        | Instr::ForNext(t)
+        | Instr::SetupTry(t)
+        | Instr::LoadSubscrJumpFalse { target: t }
+        | Instr::CompareJumpFalse { target: t, .. } => Some(t),
+        _ => None,
+    }
 }

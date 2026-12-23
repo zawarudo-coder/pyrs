@@ -607,3 +607,93 @@ print(g())
 "#;
     assert_eq!(out(src), "outer finally\ninner\n");
 }
+
+#[test]
+fn superinstruction_fusions_preserve_semantics() {
+    let src = r#"
+s = 0
+i = 0
+while i < 5:
+    s += i
+    i += 1
+print(s, i)
+
+xs = [1, 2, 3]
+xs[1] += 10
+xs[0] = 7
+print(xs)
+
+d = {"a": 1}
+d["a"] += 4
+print(d["a"])
+
+def f(a):
+    a += 5
+    return a
+print(f(1))
+
+def outer():
+    c = 10
+    def inner():
+        nonlocal c
+        c += 1
+    inner()
+    inner()
+    return c
+print(outer())
+
+g = 1
+def bump():
+    global g
+    g += 2
+bump()
+print(g)
+
+print([v for v in range(6) if v != 3], 5 if 2 < 3 else 9)
+
+class W:
+    def __lt__(self, other):
+        return 0
+if W() < 1:
+    print("truthy")
+else:
+    print("falsy")
+"#;
+    assert_eq!(
+        out(src),
+        "10 5\n[7, 12, 3]\n5\n6\n12\n3\n[0, 1, 2, 4, 5] 5\nfalsy\n"
+    );
+}
+
+#[test]
+fn method_call_resolution_matches_cpython() {
+    let src = r#"
+class C:
+    def __init__(self, v):
+        self.v = v
+    def add(self, x, y=1):
+        return self.v + x + y
+c = C(10)
+print(c.add(1), c.add(1, 2), c.add(1, y=5))
+m = c.add
+print(m(2), m(2, y=3))
+c.f = lambda: 7
+print(c.f())
+try:
+    c.nope(print("bad"))
+except AttributeError as e:
+    print("err", e)
+s = [1]
+s.append(2)
+print(s, "a,b".split(","))
+"#;
+    assert_eq!(
+        out(src),
+        "12 13 16\n13 15\n7\nerr 'C' object has no attribute 'nope'\n[1, 2] ['a', 'b']\n"
+    );
+}
+
+#[test]
+fn value_stays_compact() {
+    assert!(std::mem::size_of::<Value>() <= 24);
+}
