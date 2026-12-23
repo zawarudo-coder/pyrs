@@ -96,6 +96,15 @@ pub struct ClassData {
     pub dict: HashMap<String, Value>,
 }
 
+/// Whether a value may be used as a dict key / set element.
+pub fn is_hashable(v: &Value) -> bool {
+    match v {
+        Value::List(_) | Value::Dict(_) | Value::Set(_) => false,
+        Value::Tuple(t) => t.iter().all(is_hashable),
+        _ => true,
+    }
+}
+
 /// Whether a set contains a value equal to `x`.
 pub fn set_contains(s: &Rc<RefCell<Vec<Value>>>, x: &Value) -> bool {
     s.borrow().iter().any(|e| val_eq(e, x))
@@ -404,9 +413,11 @@ pub fn val_eq(a: &Value, b: &Value) -> bool {
             let y = y.borrow();
             x.len() == y.len() && x.iter().all(|e| y.iter().any(|f| val_eq(e, f)))
         }
-        (Value::Range(..), Value::Range(..)) => {
-            let (x, y) = (range_vec(a), range_vec(b));
-            seq_eq(&x, &y)
+        (Value::Range(a1, b1, s1), Value::Range(a2, b2, s2)) => {
+            // Compare by shape, not by materializing (ranges can be huge).
+            let n1 = range_len(*a1, *b1, *s1);
+            let n2 = range_len(*a2, *b2, *s2);
+            n1 == n2 && (n1 == 0 || (a1 == a2 && s1 == s2))
         }
         (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
         (Value::Class(x), Value::Class(y)) => Rc::ptr_eq(x, y),
@@ -414,6 +425,10 @@ pub fn val_eq(a: &Value, b: &Value) -> bool {
         (Value::Builtin(x), Value::Builtin(y)) => x == y,
         (Value::BoundMethod(x), Value::BoundMethod(y)) => Rc::ptr_eq(x, y),
         (Value::Exception(x), Value::Exception(y)) => x.kind == y.kind && x.msg == y.msg,
+        (Value::Extype(x), Value::Extype(y)) => x == y,
+        (Value::Slice(x), Value::Slice(y)) => {
+            val_eq(&x.start, &y.start) && val_eq(&x.stop, &y.stop) && val_eq(&x.step, &y.step)
+        }
         (Value::Iter(x), Value::Iter(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
@@ -443,6 +458,7 @@ pub fn ptr_eq(a: &Value, b: &Value) -> bool {
         (Value::Instance(x), Value::Instance(y)) => Rc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => x == y,
         (Value::Range(a, b, c), Value::Range(d, e, f)) => a == d && b == e && c == f,
+        (Value::Slice(x), Value::Slice(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -579,13 +595,63 @@ pub fn quote_str(s: &str) -> String {
 
 pub fn fmt_float(x: f64) -> String {
     if x.is_nan() {
-        "nan".to_string()
-    } else if x.is_infinite() {
-        if x > 0.0 { "inf" } else { "-inf" }.to_string()
-    } else if x == x.trunc() && x.abs() < 1e16 {
-        format!("{:.1}", x)
+        return "nan".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    // Rust's `{:e}` yields the shortest round-tripping mantissa, like
+    // CPython's float repr. Reshape it to CPython's rule: positional
+    // notation unless the decimal exponent is < -4 or >= 16.
+    let sci = format!("{x:e}");
+    let (mant, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let neg = mant.starts_with('-');
+    let mant = mant.trim_start_matches('-');
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let sign = if neg { "-" } else { "" };
+    if (-4..16).contains(&exp) {
+        let mut out = String::from(sign);
+        if exp >= 0 {
+            let int_len = exp as usize + 1;
+            if digits.len() <= int_len {
+                out.push_str(&digits);
+                out.push_str(&"0".repeat(int_len - digits.len()));
+                out.push_str(".0");
+            } else {
+                out.push_str(&digits[..int_len]);
+                out.push('.');
+                out.push_str(&digits[int_len..]);
+            }
+        } else {
+            out.push_str("0.");
+            out.push_str(&"0".repeat((-exp - 1) as usize));
+            out.push_str(&digits);
+        }
+        out
     } else {
-        format!("{}", x)
+        let mut out = String::from(sign);
+        let mut chars = digits.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+        }
+        let rest: String = chars.collect();
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(&rest);
+        }
+        out.push('e');
+        if exp < 0 {
+            out.push('-');
+        } else {
+            out.push('+');
+        }
+        let abs = exp.unsigned_abs();
+        if abs < 10 {
+            out.push('0');
+        }
+        out.push_str(&abs.to_string());
+        out
     }
 }
 

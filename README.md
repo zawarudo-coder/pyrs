@@ -56,9 +56,12 @@ let (value, printed) = pyrs::run_capture("print('hi')")?;
   (single/multiple bases, methods, class attributes), `return`, `raise` (bare and typed),
   `assert`, `try`/`except`/`else`/`finally`, `except (A, B) as e`.
 - Runtime: classes with MRO attribute lookup, `__init__`, `__str__`, `__repr__`, `__len__`,
-  `__getitem__`/`__setitem__`, `__iter__`, `__contains__`, `__bool__`, `__call__`,
-  operator dunders (`__add__`, `__eq__`, `__lt__`, …), exceptions with inheritance and
-  tracebacks.
+  `__getitem__`/`__setitem__`, `__iter__`/`__next__` (custom iterator protocol),
+  `__reversed__`, `__contains__`, `__bool__`, `__call__`, `__hash__`, operator dunders
+  (`__add__`, `__eq__`, `__lt__`, …), unhashable dict keys / set elements raising
+  `TypeError`, cycle-safe container repr, exceptions with inheritance and tracebacks.
+- `%` string formatting: flags (`-`, `+`, ` `, `0`), width, precision, `%s %r %d %i %f
+  %e %x %X %o %c %%`, and mapping keys (`%(name)s` with a dict).
 - Builtins: `print`, `len`, `abs`, `min`, `max`, `sum`, `sorted`, `reversed`, `enumerate`,
   `zip`, `map`, `filter`, `any`, `all`, `isinstance`, `issubclass`, `repr`, `chr`, `ord`,
   `hex`, `bin`, `oct`, `round`, `pow`, `divmod`, `id`, `hash`, `callable`, `iter`, `next`,
@@ -84,7 +87,11 @@ let (value, printed) = pyrs::run_capture("print('hi')")?;
 - Integers are 64-bit; overflow raises `OverflowError`. No complex numbers.
 - Call recursion is capped at 64 frames (raises `RecursionError`) to stay inside the
   native stack.
-- `super()` is not a builtin; call base methods through the class (`Base.method(self)`).
+- `super()`, `staticmethod`, `classmethod`, `property` and `str.format` are not
+  implemented; call base methods through the class (`Base.method(self)`).
+- `%` formatting takes dict/list/range mapping operands like CPython; default object repr
+  is `<ClassName object>` (no module name or address), and `hash(None)` / per-process
+  hash randomization are not reproduced.
 - Exception tracebacks record function names and line numbers, not source lines.
 
 ## Tests
@@ -94,9 +101,13 @@ cargo test
 ```
 
 - Unit tests inside `lexer.rs` and `parser.rs`.
-- `tests/interpreter.rs` — 11 end-to-end interpreter suites covering arithmetic,
+- `tests/interpreter.rs` — 27 end-to-end interpreter suites covering arithmetic,
   strings/slices, containers/comprehensions, closures/scoping, classes/dunders,
-  exceptions/finally, loops, builtins, error kinds, `run_capture`, and the disassembler.
+  iterators, exceptions/finally, loops, formatting, hashability, builtins, error kinds,
+  `run_capture`, and the disassembler.
+- `tests/examples.rs` + `examples/*.py` — 7 realistic programs (bank account, expression
+  evaluator, fizzbuzz, game of life, linked list, sorting, word count) whose golden
+  `.out` files were produced by CPython; `cargo test` fails on any output drift.
 
 ## License
 

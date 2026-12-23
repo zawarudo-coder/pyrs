@@ -1,0 +1,11 @@
+1 + 2 * 3 = 7
+(1 + 2) * 3 = 9
+10 / 4 = 2.5
+-3 + 5 = 2
+2 * (3 + 4) - 5 = 9
+8 / 2 / 2 = 2.0
+error: unexpected token: eof
+error: bad character: $
+error: expected ), got eof
+error: unexpected token: eof
+error: unexpected token: )

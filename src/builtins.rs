@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::ast::BinOp;
 use crate::value::*;
-use crate::vm::{class_derives_from, Vm};
+use crate::vm::{class_derives_from, ensure_hashable, Vm};
 
 pub const BUILTIN_FNS: &[&str] = &[
     "print",
@@ -115,6 +115,11 @@ pub fn is_exception_type(name: &str) -> bool {
     EXCEPTIONS.iter().any(|(n, _)| *n == name)
 }
 
+/// The static name of a builtin exception type, if `name` is one.
+pub fn exception_static(name: &str) -> Option<&'static str> {
+    EXCEPTIONS.iter().find(|(n, _)| *n == name).map(|(n, _)| *n)
+}
+
 pub fn is_exception_subclass(kind: &str, base: &str) -> bool {
     let mut cur = kind;
     loop {
@@ -151,6 +156,8 @@ const STR_METHODS: &[&str] = &[
     "rindex",
     "count",
     "isdigit",
+    "isdecimal",
+    "isnumeric",
     "isalpha",
     "isalnum",
     "isspace",
@@ -551,6 +558,41 @@ impl Vm {
     ) -> Result<Value, PyError> {
         check_args("reversed", &args, 1, 1)?;
         no_kwargs("reversed", &kwargs)?;
+        if matches!(&args[0], Value::Instance(_)) {
+            if let Some(r) = self.try_dunder(&args[0], "__reversed__", Vec::new())? {
+                let items = self.into_values(&r)?;
+                return Ok(Value::Iter(Rc::new(RefCell::new(Iterator::List(
+                    Rc::new(RefCell::new(items)),
+                    0,
+                )))));
+            }
+            let cls = match &args[0] {
+                Value::Instance(i) => i.borrow().class.clone(),
+                _ => unreachable!(),
+            };
+            let name = cls.borrow().name.clone();
+            let has_len = self.class_attr(&cls, "__len__").is_some();
+            let has_getitem = self.class_attr(&cls, "__getitem__").is_some();
+            if !(has_len && has_getitem) {
+                return perr("TypeError", format!("'{name}' object is not reversible"));
+            }
+            let n = match self.try_dunder(&args[0], "__len__", Vec::new())? {
+                Some(v) => as_int(&v).unwrap_or(0),
+                None => 0,
+            };
+            let mut items = Vec::new();
+            for idx in 0..n {
+                match self.try_dunder(&args[0], "__getitem__", vec![Value::Int(idx)])? {
+                    Some(v) => items.push(v),
+                    None => break,
+                }
+            }
+            items.reverse();
+            return Ok(Value::Iter(Rc::new(RefCell::new(Iterator::List(
+                Rc::new(RefCell::new(items)),
+                0,
+            )))));
+        }
         let mut values = self.into_values(&args[0])?;
         values.reverse();
         Ok(Value::Iter(Rc::new(RefCell::new(Iterator::List(
@@ -995,6 +1037,7 @@ impl Vm {
     ) -> Result<Value, PyError> {
         check_args("hash", &args, 1, 1)?;
         no_kwargs("hash", &kwargs)?;
+        ensure_hashable(&args[0])?;
         if let Value::Instance(_) = &args[0] {
             if let Some(r) = self.try_dunder(&args[0], "__hash__", Vec::new())? {
                 return Ok(r);
@@ -1325,26 +1368,7 @@ impl Vm {
                         if maxsplit < 0 {
                             text.split_whitespace().map(|x| x.to_string()).collect()
                         } else {
-                            let words: Vec<&str> = text.split_whitespace().collect();
-                            let k = maxsplit as usize;
-                            if words.len() <= k + 1 {
-                                words.iter().map(|x| x.to_string()).collect()
-                            } else if from_right {
-                                let cut = words.len() - k;
-                                let mut out: Vec<String> = Vec::new();
-                                if cut > 0 {
-                                    out.push(words[..cut].join(" "));
-                                }
-                                for w in &words[cut..] {
-                                    out.push(w.to_string());
-                                }
-                                out
-                            } else {
-                                let mut out: Vec<String> =
-                                    words[..k].iter().map(|x| x.to_string()).collect();
-                                out.push(words[k..].join(" "));
-                                out
-                            }
+                            split_ws_words(text, maxsplit as usize, from_right)
                         }
                     }
                     Some(Value::Str(sep)) => {
@@ -2024,6 +2048,7 @@ impl Vm {
             "get" => {
                 check_args(method, &args, 1, 2)?;
                 no_kwargs(method, &kwargs)?;
+                ensure_hashable(&args[0])?;
                 let found = d.borrow().get(&args[0]).cloned();
                 match found {
                     Some(v) => Ok(v),
@@ -2033,6 +2058,14 @@ impl Vm {
             "pop" => {
                 check_args(method, &args, 1, 2)?;
                 no_kwargs(method, &kwargs)?;
+                // CPython short-circuits an empty dict before hashing the key.
+                if d.borrow().is_empty() {
+                    return match args.get(1) {
+                        Some(def) => Ok(def.clone()),
+                        None => perr("KeyError", to_repr(&args[0])),
+                    };
+                }
+                ensure_hashable(&args[0])?;
                 let removed = d.borrow_mut().remove(&args[0]);
                 match removed {
                     Some(v) => Ok(v),
@@ -2066,6 +2099,7 @@ impl Vm {
             "setdefault" => {
                 check_args(method, &args, 1, 2)?;
                 no_kwargs(method, &kwargs)?;
+                ensure_hashable(&args[0])?;
                 let found = d.borrow().get(&args[0]).cloned();
                 if let Some(v) = found {
                     return Ok(v);
@@ -2098,6 +2132,7 @@ impl Vm {
                                         ),
                                     );
                                 }
+                                ensure_hashable(&pair[0])?;
                                 d.borrow_mut().set(pair[0].clone(), pair[1].clone());
                             }
                         }
@@ -2139,12 +2174,14 @@ impl Vm {
             "add" => {
                 check_args(method, &args, 1, 1)?;
                 no_kwargs(method, &kwargs)?;
+                ensure_hashable(&args[0])?;
                 set_add(&set, args[0].clone());
                 Ok(Value::None)
             }
             "remove" => {
                 check_args(method, &args, 1, 1)?;
                 no_kwargs(method, &kwargs)?;
+                ensure_hashable(&args[0])?;
                 match set_remove(&set, &args[0]) {
                     Some(_) => Ok(Value::None),
                     None => perr("KeyError", to_repr(&args[0])),
@@ -2153,6 +2190,7 @@ impl Vm {
             "discard" => {
                 check_args(method, &args, 1, 1)?;
                 no_kwargs(method, &kwargs)?;
+                ensure_hashable(&args[0])?;
                 set_remove(&set, &args[0]);
                 Ok(Value::None)
             }
@@ -2182,6 +2220,7 @@ impl Vm {
                 for a in &args {
                     let items = self.into_values(a)?;
                     for v in items {
+                        ensure_hashable(&v)?;
                         set_add(&set, v);
                     }
                 }
@@ -2192,6 +2231,9 @@ impl Vm {
                 let mut result: Vec<Value> = set.borrow().clone();
                 for a in &args {
                     let other = self.into_values(a)?;
+                    for v in &other {
+                        ensure_hashable(v)?;
+                    }
                     match method {
                         "union" => {
                             for v in other {
@@ -2227,6 +2269,9 @@ impl Vm {
                 check_args(method, &args, 1, 1)?;
                 no_kwargs(method, &kwargs)?;
                 let other = self.into_values(&args[0])?;
+                for v in &other {
+                    ensure_hashable(v)?;
+                }
                 let ok = set
                     .borrow()
                     .iter()
@@ -2237,6 +2282,9 @@ impl Vm {
                 check_args(method, &args, 1, 1)?;
                 no_kwargs(method, &kwargs)?;
                 let other = self.into_values(&args[0])?;
+                for v in &other {
+                    ensure_hashable(v)?;
+                }
                 let ok = other.iter().all(|v| set_contains(&set, v));
                 Ok(Value::Bool(ok))
             }
@@ -2295,5 +2343,67 @@ impl Vm {
                 format!("'float' object has no attribute '{other}'"),
             ),
         }
+    }
+}
+
+/// Whitespace `str.split(None, maxsplit)` / `str.rsplit(None, maxsplit)`
+/// with CPython's remainder rules: the remainder keeps trailing whitespace
+/// for split and leading whitespace for rsplit.
+fn split_ws_words(text: &str, maxsplit: usize, from_right: bool) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if !from_right {
+        let mut i = 0;
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        while parts.len() < maxsplit {
+            if i >= n {
+                return parts;
+            }
+            let start = i;
+            while i < n && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            parts.push(chars[start..i].iter().collect());
+            while i < n && chars[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        if i < n {
+            parts.push(chars[i..].iter().collect());
+        }
+        parts
+    } else {
+        let mut boundary = n;
+        while boundary > 0 && chars[boundary - 1].is_whitespace() {
+            boundary -= 1;
+        }
+        let mut rev: Vec<String> = Vec::new();
+        while rev.len() < maxsplit {
+            let end = boundary;
+            while boundary > 0 && chars[boundary - 1].is_whitespace() {
+                boundary -= 1;
+            }
+            if boundary == 0 {
+                break;
+            }
+            while boundary > 0 && !chars[boundary - 1].is_whitespace() {
+                boundary -= 1;
+            }
+            rev.push(chars[boundary..end].iter().collect());
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut rem_end = boundary;
+        while rem_end > 0 && chars[rem_end - 1].is_whitespace() {
+            rem_end -= 1;
+        }
+        if rem_end > 0 {
+            out.push(chars[..rem_end].iter().collect());
+        }
+        rev.reverse();
+        out.extend(rev);
+        out
     }
 }

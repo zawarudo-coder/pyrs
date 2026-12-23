@@ -1,0 +1,8 @@
+Account(1, alice, 100) Account(2, bob, 0) 100
+Account(1, alice, 120) Account(2, bob, 30) 150
+insufficient: bob has only 30
+bank error: no account 999
+value: deposit must be positive
+not found: no account 999
+[('deposit', 50), ('withdraw', 30)] [('deposit', 30)]
+150 2

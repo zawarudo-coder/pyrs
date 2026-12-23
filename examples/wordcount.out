@@ -1,0 +1,23 @@
+total words: 21
+unique: 12
+the    4
+quick  3
+slow   3
+dog    2
+fox    2
+a ['and']
+b ['barks', 'brown']
+d ['dog']
+f ['fox']
+j ['jumps']
+l ['lazy']
+o ['over']
+q ['quick']
+r ['runs']
+s ['slow']
+t ['the']
+[3, 4, 5]
+longest: quick 5
+shortest: the
+fox count: 2 cat count: 0
+common present: ['and', 'fox', 'the']

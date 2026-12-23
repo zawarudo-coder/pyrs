@@ -18,6 +18,7 @@ struct LoopCtx {
     continues: Vec<usize>,
 }
 
+#[derive(Clone)]
 enum TryEntry {
     Except,
     Finally(Vec<Stmt>),
@@ -453,13 +454,25 @@ impl Compiler {
 
     /// Emits `PopTry` (and inline finally bodies) for handler entries above
     /// `target`, so control flow leaving `try` blocks keeps the VM handler
-    /// stack balanced.
+    /// stack balanced. Reads the try stack without popping it: the try blocks
+    /// are still lexically active for code compiled after this break/continue.
+    /// While an inline finally body is compiled, the entry being unwound is
+    /// hidden from the stack so a `return` inside it only unwinds outer tries.
     fn unwind_tries(&mut self, target: usize) -> Result<(), String> {
-        while self.try_stack.len() > target {
-            let entry = self.try_stack.pop().unwrap();
+        if self.try_stack.len() <= target {
+            return Ok(());
+        }
+        let saved = self.try_stack.clone();
+        let entries: Vec<TryEntry> = self.try_stack[target..].iter().rev().cloned().collect();
+        let mut len = self.try_stack.len();
+        for entry in entries {
+            len -= 1;
             self.emit(Instr::PopTry);
             if let TryEntry::Finally(body) = entry {
-                self.compile_finally(&body)?;
+                self.try_stack.truncate(len);
+                let res = self.compile_finally(&body);
+                self.try_stack = saved.clone();
+                res?;
             }
         }
         Ok(())

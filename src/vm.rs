@@ -321,6 +321,18 @@ fn scope_set(scope: &Option<Rc<Scope>>, name: &str, value: Value) -> bool {
     false
 }
 
+/// Raises TypeError for unhashable dict keys / set elements.
+pub(crate) fn ensure_hashable(v: &Value) -> Result<(), PyError> {
+    if is_hashable(v) {
+        Ok(())
+    } else {
+        Err(PyError::new(
+            "TypeError",
+            format!("unhashable type: '{}'", type_name(v)),
+        ))
+    }
+}
+
 fn bind_attr(this: Value, attr: Value) -> Value {
     if matches!(&attr, Value::Function(_)) {
         Value::BoundMethod(Rc::new(BoundMethodData {
@@ -490,13 +502,29 @@ impl Vm {
                 frame.push(it);
             }
             Instr::ForNext(t) => {
-                let nextv = match frame.stack.last() {
-                    Some(Value::Iter(it)) => it.borrow_mut().next_value(),
-                    _ => None,
+                let top = frame.peek();
+                let nextv = match &top {
+                    Value::Iter(it) => Some(it.borrow_mut().next_value()),
+                    Value::Instance(_) => match self.try_dunder(&top, "__next__", Vec::new()) {
+                        Ok(Some(v)) => Some(Some(v)),
+                        Ok(None) => {
+                            let cname = match &top {
+                                Value::Instance(i) => i.borrow().class.borrow().name.clone(),
+                                _ => type_name(&top).to_string(),
+                            };
+                            return Self::err(
+                                "TypeError",
+                                format!("'{cname}' object is not an iterator"),
+                            );
+                        }
+                        Err(e) if e.kind == "StopIteration" => Some(None),
+                        Err(e) => return Err(e),
+                    },
+                    _ => Some(None),
                 };
                 match nextv {
-                    Some(v) => frame.push(v),
-                    None => {
+                    Some(Some(v)) => frame.push(v),
+                    _ => {
                         frame.pop();
                         frame.ip = *t as usize;
                     }
@@ -523,6 +551,7 @@ impl Vm {
                 for _ in 0..*n {
                     let v = frame.pop();
                     let k = frame.pop();
+                    ensure_hashable(&k)?;
                     pairs.push((k, v));
                 }
                 pairs.reverse();
@@ -533,9 +562,14 @@ impl Vm {
                 frame.push(Value::Dict(Rc::new(RefCell::new(d))));
             }
             Instr::BuildSet(n) => {
-                let set = Rc::new(RefCell::new(Vec::new()));
+                let mut items = Vec::with_capacity(*n as usize);
                 for _ in 0..*n {
-                    let v = frame.pop();
+                    items.push(frame.pop());
+                }
+                items.reverse();
+                let set = Rc::new(RefCell::new(Vec::new()));
+                for v in items {
+                    ensure_hashable(&v)?;
                     set_add(&set, v);
                 }
                 frame.push(Value::Set(set));
@@ -1303,6 +1337,7 @@ impl Vm {
         if let Some(v) = args.first() {
             let items = self.into_values(v)?;
             for item in items {
+                ensure_hashable(&item)?;
                 set_add(&set, item);
             }
         }
@@ -1338,6 +1373,7 @@ impl Vm {
                                 ),
                             );
                         }
+                        ensure_hashable(&pair[0])?;
                         d.set(pair[0].clone(), pair[1].clone());
                     }
                 }
@@ -1408,11 +1444,21 @@ impl Vm {
             return Self::err("TypeError", "type() takes no keyword arguments");
         }
         if args.len() == 1 {
-            return Ok(match &args[0] {
+            let t = match &args[0] {
                 Value::Class(c) => Value::Class(c.clone()),
                 Value::Instance(i) => Value::Class(i.borrow().class.clone()),
+                Value::Exception(e) => {
+                    if let Some(c) = self.known_classes.get(&e.kind) {
+                        Value::Class(c.clone())
+                    } else if let Some(n) = builtins::exception_static(&e.kind) {
+                        Value::Extype(n)
+                    } else {
+                        Value::Extype("Exception")
+                    }
+                }
                 v => Value::Extype(type_name(v)),
-            });
+            };
+            return Ok(t);
         }
         if args.len() != 3 {
             return Self::err(
@@ -1713,7 +1759,16 @@ impl Vm {
                                 return Self::err("ZeroDivisionError", "float modulo");
                             }
                             let xv = num_f64(x);
-                            Ok(Value::Float(xv - (xv / yv).floor() * yv))
+                            let r = xv % yv;
+                            let out = if r != 0.0 && ((r < 0.0) != (yv < 0.0)) {
+                                r + yv
+                            } else if r == 0.0 {
+                                // Zero takes the sign of the divisor, like CPython.
+                                r.copysign(yv)
+                            } else {
+                                r
+                            };
+                            Ok(Value::Float(out))
                         }
                     };
                 }
@@ -1935,11 +1990,26 @@ impl Vm {
                 }
                 Ok(false)
             }
-            Value::Set(s) => Ok(set_contains(s, item)),
+            Value::Set(s) => {
+                ensure_hashable(item)?;
+                Ok(set_contains(s, item))
+            }
             Value::Dict(d) => {
+                ensure_hashable(item)?;
                 let found = d.borrow().get(item).is_some();
                 Ok(found)
             }
+            Value::Iter(it) => loop {
+                let next = it.borrow_mut().next_value();
+                match next {
+                    Some(x) => {
+                        if self.values_equal(&x, item)? {
+                            return Ok(true);
+                        }
+                    }
+                    None => return Ok(false),
+                }
+            },
             Value::Range(..) => {
                 for x in range_vec(container) {
                     if val_eq(&x, item) {
@@ -2050,32 +2120,122 @@ impl Vm {
                 }
                 self.to_repr_value(v)
             }
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) => {
+                self.repr_depth(v, 0)
+            }
             _ => Ok(to_str(v)),
         }
     }
 
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_repr_value(&mut self, v: &Value) -> Result<String, PyError> {
-        if matches!(v, Value::Instance(_)) {
-            if let Some(r) = self.try_dunder(v, "__repr__", Vec::new())? {
-                return Ok(to_str(&r));
-            }
+        self.repr_depth(v, 0)
+    }
+
+    /// Repr that routes container elements and instances through `__repr__`
+    /// and bounds nesting so cyclic containers cannot overflow the stack.
+    fn repr_depth(&mut self, v: &Value, depth: usize) -> Result<String, PyError> {
+        if depth > 32 {
+            return Ok("...".to_string());
         }
-        Ok(to_repr(v))
+        match v {
+            Value::List(l) => {
+                let items = l.borrow().clone();
+                let mut parts = Vec::with_capacity(items.len());
+                for it in &items {
+                    parts.push(self.repr_depth(it, depth + 1)?);
+                }
+                Ok(format!("[{}]", parts.join(", ")))
+            }
+            Value::Tuple(t) => {
+                let items = (**t).clone();
+                let mut parts = Vec::with_capacity(items.len());
+                for it in &items {
+                    parts.push(self.repr_depth(it, depth + 1)?);
+                }
+                if parts.len() == 1 {
+                    Ok(format!("({},)", parts[0]))
+                } else {
+                    Ok(format!("({})", parts.join(", ")))
+                }
+            }
+            Value::Dict(d) => {
+                let entries = d.borrow().entries.clone();
+                let mut parts = Vec::with_capacity(entries.len());
+                for (k, val) in &entries {
+                    let ks = self.repr_depth(k, depth + 1)?;
+                    let vs = self.repr_depth(val, depth + 1)?;
+                    parts.push(format!("{ks}: {vs}"));
+                }
+                Ok(format!("{{{}}}", parts.join(", ")))
+            }
+            Value::Set(s) => {
+                let items = s.borrow().clone();
+                if items.is_empty() {
+                    return Ok("set()".to_string());
+                }
+                let mut parts = Vec::with_capacity(items.len());
+                for it in &items {
+                    parts.push(self.repr_depth(it, depth + 1)?);
+                }
+                Ok(format!("{{{}}}", parts.join(", ")))
+            }
+            Value::Instance(_) => {
+                if let Some(r) = self.try_dunder(v, "__repr__", Vec::new())? {
+                    return Ok(to_str(&r));
+                }
+                Ok(to_repr(v))
+            }
+            _ => Ok(to_repr(v)),
+        }
     }
 
     pub(crate) fn get_iter_value(&mut self, v: &Value) -> Result<Value, PyError> {
         if matches!(v, Value::Instance(_)) {
             if let Some(r) = self.try_dunder(v, "__iter__", Vec::new())? {
+                if matches!(r, Value::Iter(_) | Value::Instance(_)) {
+                    return Ok(r);
+                }
                 return iter_value(&r);
+            }
+            // An instance with __next__ but no __iter__ acts as its own iterator.
+            if self.has_method(v, "__next__") {
+                return Ok(v.clone());
             }
         }
         iter_value(v)
     }
 
+    fn has_method(&self, v: &Value, name: &str) -> bool {
+        match v {
+            Value::Instance(i) => {
+                let cls = i.borrow().class.clone();
+                self.class_attr(&cls, name).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn iter_obj(&mut self, v: &Value) -> Result<Rc<RefCell<Iterator>>, PyError> {
         match self.get_iter_value(v)? {
             Value::Iter(rc) => Ok(rc),
+            // shortcut: builtins like enumerate/zip/map/filter snapshot a
+            // custom iterator object into a list iterator (loses laziness).
+            other @ Value::Instance(_) => {
+                let mut items = Vec::new();
+                loop {
+                    match self.try_dunder(&other, "__next__", Vec::new()) {
+                        Ok(Some(x)) => items.push(x),
+                        Ok(None) => break,
+                        Err(e) if e.kind == "StopIteration" => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Rc::new(RefCell::new(Iterator::List(
+                    Rc::new(RefCell::new(items)),
+                    0,
+                ))))
+            }
             _ => Err(PyError::new("TypeError", "iter() returned non-iterator")),
         }
     }
@@ -2084,17 +2244,31 @@ impl Vm {
     pub(crate) fn into_values(&mut self, v: &Value) -> Result<Vec<Value>, PyError> {
         if matches!(v, Value::Instance(_)) {
             let it = self.get_iter_value(v)?;
-            if let Value::Iter(rc) = it {
-                let mut out = Vec::new();
-                loop {
+            let mut out = Vec::new();
+            match it {
+                Value::Iter(rc) => loop {
                     let n = rc.borrow_mut().next_value();
                     match n {
                         Some(x) => out.push(x),
                         None => break,
                     }
+                },
+                other @ Value::Instance(_) => loop {
+                    match self.try_dunder(&other, "__next__", Vec::new()) {
+                        Ok(Some(x)) => out.push(x),
+                        Ok(None) => break,
+                        Err(e) if e.kind == "StopIteration" => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                other => {
+                    return Self::err(
+                        "TypeError",
+                        format!("'{}' object is not iterable", type_name(&other)),
+                    )
                 }
-                return Ok(out);
             }
+            return Ok(out);
         }
         iter_values(v)
     }
@@ -2141,6 +2315,7 @@ impl Vm {
                 }
             }
             Value::Dict(d) => {
+                ensure_hashable(index)?;
                 let found = d.borrow().get(index).cloned();
                 match found {
                     Some(v) => Ok(v),
@@ -2151,15 +2326,16 @@ impl Vm {
                 let n = range_len(*a, *b, *step);
                 match index {
                     Value::Slice(sl) => {
-                        let idxs = slice_indices(sl, n.max(0) as usize)?;
-                        if idxs.is_empty() {
-                            return Ok(Value::Range(0, 0, 1));
-                        }
-                        let stride = as_int(&sl.step).unwrap_or(1);
-                        let new_step = *step * stride;
-                        let first = *a + idxs[0] as i64 * *step;
-                        let last = *a + *idxs.last().unwrap() as i64 * *step;
-                        Ok(Value::Range(first, last + new_step, new_step))
+                        // Same arithmetic as CPython's range slicing: the
+                        // slice bounds are normalized against the length and
+                        // mapped back through the range's own start/step.
+                        let len = n.max(0) as usize;
+                        let (start_idx, stop_idx, stride) = slice_bounds(sl, len)?;
+                        Ok(Value::Range(
+                            *a + start_idx * *step,
+                            *a + stop_idx * *step,
+                            *step * stride,
+                        ))
                     }
                     _ => {
                         let i = normalize_index(index, n.max(0) as usize)?;
@@ -2238,6 +2414,7 @@ impl Vm {
                 }
             },
             Value::Dict(d) => {
+                ensure_hashable(index)?;
                 d.borrow_mut().set(index.clone(), value);
                 Ok(())
             }
@@ -2288,6 +2465,7 @@ impl Vm {
                 }
             },
             Value::Dict(d) => {
+                ensure_hashable(index)?;
                 let removed = d.borrow_mut().remove(index);
                 if removed.is_some() {
                     Ok(())
@@ -2383,6 +2561,15 @@ impl Vm {
                     format!("'{}' object has no attribute '{name}'", e.kind),
                 ),
             },
+            Value::Range(a, b, c) => match name {
+                "start" => Ok(Value::Int(*a)),
+                "stop" => Ok(Value::Int(*b)),
+                "step" => Ok(Value::Int(*c)),
+                _ => Self::err(
+                    "AttributeError",
+                    format!("'range' object has no attribute '{name}'"),
+                ),
+            },
             other => {
                 let ty = type_name(other);
                 if builtins::type_method_known(ty, name) {
@@ -2459,6 +2646,9 @@ impl Vm {
     }
 
     fn percent_format(&mut self, fmt: &str, arg: &Value) -> Result<Value, PyError> {
+        // CPython treats non-tuple, non-str objects with a mapping protocol
+        // (dict, list, range, __getitem__ instances) as `%` mapping operands.
+        let mapping = matches!(arg, Value::List(_) | Value::Dict(_) | Value::Range(..));
         let vals: Vec<Value> = match arg {
             Value::Tuple(t) => (**t).clone(),
             other => vec![other.clone()],
@@ -2483,12 +2673,30 @@ impl Vm {
                 i += 1;
                 continue;
             }
+            // Optional mapping key: %(name)s
+            let mut map_key: Option<String> = None;
+            if chars[i] == '(' {
+                let kstart = i + 1;
+                let mut j = kstart;
+                while j < chars.len() && chars[j] != ')' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err(PyError::new("ValueError", "incomplete format key"));
+                }
+                map_key = Some(chars[kstart..j].iter().collect());
+                i = j + 1;
+            }
             let mut zero = false;
             let mut left = false;
+            let mut plus = false;
+            let mut space = false;
             while i < chars.len() && matches!(chars[i], '-' | '+' | ' ' | '0' | '#') {
                 match chars[i] {
                     '-' => left = true,
                     '0' => zero = true,
+                    '+' => plus = true,
+                    ' ' => space = true,
                     _ => {}
                 }
                 i += 1;
@@ -2513,28 +2721,83 @@ impl Vm {
             }
             let conv = chars[i];
             i += 1;
-            if ai >= vals.len() {
-                return Err(PyError::new(
-                    "TypeError",
-                    "not enough arguments for format string",
-                ));
-            }
-            let v = vals[ai].clone();
-            ai += 1;
+            let v: Value = match &map_key {
+                Some(k) => match arg {
+                    Value::Dict(d) => {
+                        let key = Value::Str(Rc::new(k.clone()));
+                        match d.borrow().get(&key).cloned() {
+                            Some(v) => v,
+                            None => return Err(PyError::new("KeyError", to_repr(&key))),
+                        }
+                    }
+                    Value::List(l) => {
+                        let items = l.borrow();
+                        let mut idx: i64 = k.parse().map_err(|_| {
+                            PyError::new(
+                                "TypeError",
+                                "list indices must be integers, not str".to_string(),
+                            )
+                        })?;
+                        if idx < 0 {
+                            idx += items.len() as i64;
+                        }
+                        if idx < 0 || idx >= items.len() as i64 {
+                            return Err(PyError::new("IndexError", "list index out of range"));
+                        }
+                        items[idx as usize].clone()
+                    }
+                    Value::Range(a, b, c) => {
+                        let mut idx: i64 = k.parse().map_err(|_| {
+                            PyError::new("TypeError", "range indices must be integers")
+                        })?;
+                        let n = range_len(*a, *b, *c);
+                        if idx < 0 {
+                            idx += n;
+                        }
+                        if idx < 0 || idx >= n {
+                            return Err(PyError::new(
+                                "IndexError",
+                                "range object index out of range",
+                            ));
+                        }
+                        Value::Int(*a + idx * *c)
+                    }
+                    other => {
+                        return Err(PyError::new(
+                            "TypeError",
+                            format!("format requires a mapping, not {}", type_name(other)),
+                        ))
+                    }
+                },
+                None => {
+                    if ai >= vals.len() {
+                        return Err(PyError::new(
+                            "TypeError",
+                            "not enough arguments for format string",
+                        ));
+                    }
+                    let v = vals[ai].clone();
+                    ai += 1;
+                    v
+                }
+            };
             let mut text = match conv {
                 's' => self.to_str_value(&v)?,
                 'r' => self.to_repr_value(&v)?,
                 'd' | 'i' => match as_int(&v) {
                     Some(n) => n.to_string(),
-                    None => {
-                        return Err(PyError::new(
-                            "TypeError",
-                            format!(
-                                "%d format: a real number is required, not {}",
-                                type_name(&v)
-                            ),
-                        ))
-                    }
+                    None => match as_num(&v).map(num_f64) {
+                        Some(x) if x.is_finite() => (x as i64).to_string(),
+                        _ => {
+                            return Err(PyError::new(
+                                "TypeError",
+                                format!(
+                                    "%{conv} format: a real number is required, not {}",
+                                    type_name(&v)
+                                ),
+                            ))
+                        }
+                    },
                 },
                 'f' | 'F' => {
                     let x = as_num(&v).map(num_f64).ok_or_else(|| {
@@ -2575,6 +2838,38 @@ impl Vm {
                         ))
                     }
                 },
+                'c' => match &v {
+                    Value::Str(s) => {
+                        let mut it = s.chars();
+                        match (it.next(), it.next()) {
+                            (Some(ch), None) => ch.to_string(),
+                            _ => return Err(PyError::new("TypeError", "%c requires int or char")),
+                        }
+                    }
+                    other => match as_int(other) {
+                        Some(n) if (0..=0x10FFFF).contains(&n) => match char::from_u32(n as u32) {
+                            Some(ch) => ch.to_string(),
+                            None => {
+                                return Err(PyError::new(
+                                    "OverflowError",
+                                    "%c arg not in range(0x110000)",
+                                ))
+                            }
+                        },
+                        Some(_) => {
+                            return Err(PyError::new(
+                                "OverflowError",
+                                "%c arg not in range(0x110000)",
+                            ))
+                        }
+                        None => {
+                            return Err(PyError::new(
+                                "TypeError",
+                                format!("%c requires int or char, not {}", type_name(other)),
+                            ))
+                        }
+                    },
+                },
                 other => {
                     return Err(PyError::new(
                         "ValueError",
@@ -2589,6 +2884,13 @@ impl Vm {
                     }
                 }
             }
+            if matches!(conv, 'd' | 'i' | 'f' | 'F' | 'e' | 'E') && !text.starts_with('-') {
+                if plus {
+                    text.insert(0, '+');
+                } else if space {
+                    text.insert(0, ' ');
+                }
+            }
             let len = text.chars().count();
             if len < width {
                 let pad = width - len;
@@ -2599,6 +2901,10 @@ impl Vm {
                 {
                     if let Some(rest) = text.strip_prefix('-') {
                         text = format!("-{}{}", "0".repeat(pad), rest);
+                    } else if let Some(rest) = text.strip_prefix('+') {
+                        text = format!("+{}{}", "0".repeat(pad), rest);
+                    } else if let Some(rest) = text.strip_prefix(' ') {
+                        text = format!(" {}{}", "0".repeat(pad), rest);
                     } else {
                         text = format!("{}{}", "0".repeat(pad), text);
                     }
@@ -2608,7 +2914,7 @@ impl Vm {
             }
             out.push_str(&text);
         }
-        if ai < vals.len() && matches!(arg, Value::Tuple(_)) {
+        if ai < vals.len() && !mapping {
             return Err(PyError::new(
                 "TypeError",
                 "not all arguments converted during string formatting",

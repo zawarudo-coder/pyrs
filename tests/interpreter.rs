@@ -377,3 +377,233 @@ fn cli_disassembles() {
     assert!(dis.contains("STORE_NAME x"));
     assert!(dis.contains("CALL 1"));
 }
+
+#[test]
+fn type_objects_compare_equal() {
+    assert_eq!(
+        out("print(int == int, type(1) == int, type(1) is int if False else True)"),
+        "True True True\n"
+    );
+    assert_eq!(
+        out("e = ValueError('x')\nprint(type(e).__name__, type(e) == ValueError, isinstance(e, ValueError))"),
+        "ValueError True True\n"
+    );
+    assert_eq!(
+        out("class E(Exception): pass\ne = E('m')\nprint(type(e).__name__, isinstance(e, Exception))"),
+        "E True\n"
+    );
+}
+
+#[test]
+fn container_repr_uses_instance_dunders() {
+    let src = "\
+class P:
+    def __repr__(self): return 'P()'
+p = P()
+print(p, [p, (p,)], {'k': p}, {p}, [[p]])
+";
+    assert_eq!(out(src), "P() [P(), (P(),)] {'k': P()} {P()} [[P()]]\n");
+}
+
+#[test]
+fn self_referential_repr_is_bounded() {
+    assert_eq!(
+        out("a = []\na.append(a)\ns = repr(a)\nprint(s.startswith('['), s.endswith(']'), len(s) > 2)"),
+        "True True True\n"
+    );
+    assert_eq!(
+        out("d = {}\nd['k'] = d\ns = repr(d)\nprint(s.startswith('{'), s.endswith('}'))"),
+        "True True\n"
+    );
+}
+
+#[test]
+fn custom_iterator_protocol() {
+    let src = "\
+class Countdown:
+    def __init__(self, n): self.n = n
+    def __iter__(self): return self
+    def __next__(self):
+        if self.n == 0: raise StopIteration
+        self.n -= 1
+        return self.n
+print(list(Countdown(3)))
+for x in Countdown(2): print('x', x)
+print(sum(Countdown(4)), 2 in Countdown(3), list(enumerate(Countdown(2))))
+a, b, c = Countdown(3)
+print(a, b, c)
+";
+    assert_eq!(
+        out(src),
+        "[2, 1, 0]\nx 1\nx 0\n6 True [(0, 1), (1, 0)]\n2 1 0\n"
+    );
+    assert_eq!(err_kind("for x in 5: pass"), "TypeError");
+}
+
+#[test]
+fn range_and_slice_semantics() {
+    assert_eq!(
+        out("print(range(0, 10, 2) == range(0, 9, 2), range(0) == range(5, 5), slice(1, 2) == slice(1, 2))"),
+        "True True True\n"
+    );
+    assert_eq!(out("x = slice(1)\nprint(x is x)"), "True\n");
+    assert_eq!(
+        out("r = range(2, 8, 2)\nprint(r.start, r.stop, r.step)"),
+        "2 8 2\n"
+    );
+}
+
+#[test]
+fn unhashable_keys_raise_type_error() {
+    assert_eq!(err_kind("x = {[1]: 2}"), "TypeError");
+    assert_eq!(err_kind("x = {[1]}"), "TypeError");
+    assert_eq!(err_kind("print([] in {})"), "TypeError");
+    assert_eq!(err_kind("print([] in {1})"), "TypeError");
+    assert_eq!(err_kind("hash([])"), "TypeError");
+    assert_eq!(err_kind("s = set()\ns.add([])"), "TypeError");
+    assert_eq!(err_kind("d = {}\nd[[1]] = 2"), "TypeError");
+    // hashable nested tuples still work
+    assert_eq!(
+        out("d = {(1, ('a',)): 'ok'}\nprint(d[(1, ('a',))])"),
+        "ok\n"
+    );
+}
+
+#[test]
+fn percent_formatting_mapping_rule() {
+    assert_eq!(
+        out("print('abc' % [1, 2], 'abc' % {'a': 1}, '%s' % 5, '%s' % [1, 2])"),
+        "abc abc 5 [1, 2]\n"
+    );
+    assert_eq!(err_kind("'abc' % 5"), "TypeError");
+    assert_eq!(err_kind("'abc' % (1,)"), "TypeError");
+    assert_eq!(out("print('%%' % ())"), "%\n");
+}
+
+#[test]
+fn membership_in_iterators() {
+    assert_eq!(
+        out("print(2 in reversed([1, 2, 3]), 9 in reversed([1, 2, 3]), {} in reversed((1, 2, 3)))"),
+        "True False False\n"
+    );
+    assert_eq!(
+        out("print('a' in iter('abc'), 'z' in iter('abc'))"),
+        "True False\n"
+    );
+}
+
+#[test]
+fn finally_runs_for_break_and_continue_in_same_try() {
+    // Regression: compiling one break/continue inside try/finally must not
+    // consume the try entry for the next break/continue in the same block.
+    let src = "\
+def f():
+    out = []
+    for i in range(4):
+        try:
+            if i == 1:
+                continue
+            if i == 3:
+                break
+            out.append(i)
+        finally:
+            out.append(-i)
+    return out
+print(f())
+";
+    assert_eq!(out(src), "[0, 0, -1, 2, -2, -3]\n");
+}
+
+#[test]
+fn percent_flags_c_and_mapping_keys() {
+    assert_eq!(
+        out("print('%+d|%+d|% d|%05.1f|%-6.2f|' % (5, -5, 5, 3.5, 2.5))"),
+        "+5|-5| 5|003.5|2.50  |\n"
+    );
+    assert_eq!(
+        out("print('%c%c' % (65, 66), '%c' % 'Z', '%d' % 3.9)"),
+        "AB Z 3\n"
+    );
+    assert_eq!(
+        out("print('%(a)s-%(b)03d' % {'a': 'x', 'b': 7}, '%(x).2f' % {'x': 1.234})"),
+        "x-007 1.23\n"
+    );
+}
+
+#[test]
+fn unhashable_dict_and_set_lookups() {
+    assert_eq!(err_kind("x = {}\nx.get([])"), "TypeError");
+    assert_eq!(err_kind("x = {}\nx.setdefault([])"), "TypeError");
+    assert_eq!(err_kind("x = {}\nx.update([([1], 2)])"), "TypeError");
+    assert_eq!(err_kind("x = {1}\nx.issubset([[1]])"), "TypeError");
+    assert_eq!(err_kind("x = {1: 2}\nx.pop([], 1)"), "TypeError");
+    assert_eq!(err_kind("x = {}\nx.pop([])"), "KeyError");
+    assert_eq!(out("print({}.pop([], 1))"), "1\n");
+}
+
+#[test]
+fn range_slicing_uses_range_arithmetic() {
+    assert_eq!(
+        out("print(range(10)[::3], range(10)[5:1], range(10)[::-2], range(2, 20, 3)[1:4])"),
+        "range(0, 10, 3) range(5, 1) range(9, -1, -2) range(5, 14, 3)\n"
+    );
+    assert_eq!(
+        out("print(range(10)[::3] == range(0, 10, 3), list(range(10)[::3]))"),
+        "True [0, 3, 6, 9]\n"
+    );
+}
+
+#[test]
+fn reversed_protocol() {
+    let rev = "\
+class R:
+    def __init__(self): self.xs = [1, 2, 3]
+    def __len__(self): return len(self.xs)
+    def __getitem__(self, i): return self.xs[i]
+print(list(reversed(R())))
+";
+    assert_eq!(out(rev), "[3, 2, 1]\n");
+    let only_iter = "\
+class Cd:
+    def __iter__(self): return self
+    def __next__(self): raise StopIteration
+reversed(Cd())
+";
+    assert_eq!(err_kind(only_iter), "TypeError");
+}
+
+#[test]
+fn float_repr_formatting() {
+    assert_eq!(
+        out("print(1e16, 1e15, 1e-5, 0.0001, 1.0, -0.0, 2.5e-7, 123456789012345.0)"),
+        "1e+16 1000000000000000.0 1e-05 0.0001 1.0 -0.0 2.5e-07 123456789012345.0\n"
+    );
+    assert_eq!(
+        out("print(float('inf'), float('-inf'), 0.1 + 0.2)"),
+        "inf -inf 0.30000000000000004\n"
+    );
+}
+
+#[test]
+fn split_whitespace_maxsplit_matches_cpython() {
+    assert_eq!(
+        out("print('  a  b  '.split(None, 0), '  a  b  '.split(None, 1), '  a  b  '.rsplit(None, 1), 'a'.split(None, 5))"),
+        "['a  b  '] ['a', 'b  '] ['  a', 'b'] ['a']\n"
+    );
+}
+
+#[test]
+fn nested_finally_return_unwinds_outer_tries() {
+    let src = r#"
+def g():
+    try:
+        try:
+            return "x"
+        finally:
+            return "inner"
+    finally:
+        print("outer finally")
+print(g())
+"#;
+    assert_eq!(out(src), "outer finally\ninner\n");
+}
