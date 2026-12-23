@@ -2275,20 +2275,22 @@ impl Vm {
 
     pub(crate) fn get_item(&mut self, obj: &Value, index: &Value) -> Result<Value, PyError> {
         match obj {
-            Value::List(l) => {
-                let items = l.borrow().clone();
-                match index {
-                    Value::Slice(sl) => {
-                        let idxs = slice_indices(sl, items.len())?;
-                        let out: Vec<Value> = idxs.iter().map(|&i| items[i].clone()).collect();
-                        Ok(Value::List(Rc::new(RefCell::new(out))))
-                    }
-                    _ => {
-                        let i = normalize_index(index, items.len())?;
-                        Ok(items[i].clone())
-                    }
+            Value::List(l) => match index {
+                Value::Slice(sl) => {
+                    let items = l.borrow().clone();
+                    let idxs = slice_indices(sl, items.len())?;
+                    let out: Vec<Value> = idxs.iter().map(|&i| items[i].clone()).collect();
+                    Ok(Value::List(Rc::new(RefCell::new(out))))
                 }
-            }
+                _ => {
+                    // Borrow just long enough to read one element: cloning the
+                    // whole list here makes `xs[i]` reads O(n).
+                    let len = l.borrow().len();
+                    let i = normalize_index(index, len)?;
+                    let v = l.borrow()[i].clone();
+                    Ok(v)
+                }
+            },
             Value::Tuple(t) => match index {
                 Value::Slice(sl) => {
                     let idxs = slice_indices(sl, t.len())?;
@@ -2300,20 +2302,20 @@ impl Vm {
                     Ok(t[i].clone())
                 }
             },
-            Value::Str(s) => {
-                let chars: Vec<char> = s.chars().collect();
-                match index {
-                    Value::Slice(sl) => {
-                        let idxs = slice_indices(sl, chars.len())?;
-                        let out: String = idxs.iter().map(|&i| chars[i]).collect();
-                        Ok(Value::Str(Rc::new(out)))
-                    }
-                    _ => {
-                        let i = normalize_index(index, chars.len())?;
-                        Ok(Value::Str(Rc::new(chars[i].to_string())))
-                    }
+            Value::Str(s) => match index {
+                Value::Slice(sl) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let idxs = slice_indices(sl, chars.len())?;
+                    let out: String = idxs.iter().map(|&i| chars[i]).collect();
+                    Ok(Value::Str(Rc::new(out)))
                 }
-            }
+                _ => {
+                    let n = s.chars().count();
+                    let i = normalize_index(index, n)?;
+                    let ch = s.chars().nth(i).unwrap_or('\0');
+                    Ok(Value::Str(Rc::new(ch.to_string())))
+                }
+            },
             Value::Dict(d) => {
                 ensure_hashable(index)?;
                 let found = d.borrow().get(index).cloned();

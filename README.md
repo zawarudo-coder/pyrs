@@ -105,9 +105,10 @@ cargo test
   strings/slices, containers/comprehensions, closures/scoping, classes/dunders,
   iterators, exceptions/finally, loops, formatting, hashability, builtins, error kinds,
   `run_capture`, and the disassembler.
-- `tests/examples.rs` + `examples/*.py` — 7 realistic programs (bank account, expression
-  evaluator, fizzbuzz, game of life, linked list, sorting, word count) whose golden
-  `.out` files were produced by CPython; `cargo test` fails on any output drift.
+- `tests/examples.rs` + `examples/*.py` — 8 realistic programs (bank account, expression
+  evaluator, fizzbuzz, game of life, linked list, sorting, word count, and a sieve/matrix/
+  class workload soak test) whose golden `.out` files were produced by CPython; `cargo test`
+  fails on any output drift.
 
 ## License
 

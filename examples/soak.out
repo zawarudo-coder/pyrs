@@ -1,0 +1,12 @@
+primes 5133 121013308 49999
+fib 102334155 1548008755920
+mat 30982 530 610
+abc ['abc']
+art ['art', 'rat', 'tar']
+eilnst ['enlist', 'listen', 'silent']
+eilv ['evil', 'live', 'vile']
+Poly([1, 3, 3]) Poly([0, 1, 2, 3]) 102 19
+retry total 73
+[('the', 3), ('brown', 1), ('dog', 1)]
+3 olleh
+done
