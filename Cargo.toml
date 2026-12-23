@@ -1,0 +1,17 @@
+[package]
+name = "pyrs"
+version = "0.1.0"
+edition = "2021"
+description = "A Python compiler and bytecode VM written in Rust"
+license = "MIT"
+
+[lib]
+name = "pyrs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pyrs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
