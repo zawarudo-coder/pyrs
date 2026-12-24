@@ -1,0 +1,6 @@
+Vector(4, 6) Vector(3, 6) True False 52
+vec vec Vector
+rect area=6
+square area=16
+6 25
+['shape', 'rect', 'square']

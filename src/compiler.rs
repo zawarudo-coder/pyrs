@@ -131,8 +131,34 @@ impl Compiler {
                 }
             })
             .collect();
+        let mut has_fast = false;
+        let mut has_cells = false;
+        let mut has_local_cells = false;
+        for kind in &name_kinds {
+            match kind {
+                NameKind::LocalFast | NameKind::Global => has_fast = true,
+                NameKind::Free => {
+                    has_fast = true;
+                    has_cells = true;
+                }
+                NameKind::LocalCell => {
+                    has_cells = true;
+                    has_local_cells = true;
+                }
+                NameKind::Nonlocal => has_cells = true,
+                NameKind::Module | NameKind::Class => {}
+            }
+        }
+        for p in &self.params {
+            if let Some(i) = self.name_map.get(p) {
+                if name_kinds.get(*i as usize) != Some(&NameKind::LocalCell) {
+                    has_fast = true;
+                }
+            }
+        }
         let kinds_for_peephole = name_kinds.clone();
         self.peephole(&kinds_for_peephole);
+        let code_len = self.code.len();
         let param_indices: Vec<u32> = self
             .params
             .iter()
@@ -141,6 +167,10 @@ impl Compiler {
         Rc::new(CodeObject {
             name: self.name,
             params: self.params,
+            attr_cache: std::cell::RefCell::new(vec![(0, 0); code_len]),
+            has_fast,
+            has_cells,
+            has_local_cells,
             param_indices,
             name_kinds,
             ntemps: self.ntemps,
@@ -183,6 +213,60 @@ impl Compiler {
                         if !self.jumps_into_window(i, i + 2) {
                             let target = if (t as usize) >= i + 2 { t - 1 } else { t };
                             self.replace_window(i, 2, Instr::LoadSubscrJumpFalse { target });
+                            fused = true;
+                            break;
+                        }
+                    }
+                }
+                if i + 1 < n {
+                    match (&self.code[i], &self.code[i + 1]) {
+                        (Instr::LoadName(o), Instr::LoadAttr(a)) if fast_kind(kinds, *o) => {
+                            let (o, a) = (*o, *a);
+                            if !self.jumps_into_window(i, i + 2) {
+                                self.replace_window(i, 2, Instr::LoadAttrName { obj: o, attr: a });
+                                fused = true;
+                                break;
+                            }
+                        }
+                        (Instr::LoadName(o), Instr::LoadMethod(m)) if fast_kind(kinds, *o) => {
+                            let (o, m) = (*o, *m);
+                            if !self.jumps_into_window(i, i + 2) {
+                                self.replace_window(
+                                    i,
+                                    2,
+                                    Instr::LoadMethodOfName { obj: o, method: m },
+                                );
+                                fused = true;
+                                break;
+                            }
+                        }
+                        (Instr::Const(k), Instr::Bin(op)) => {
+                            let (k, op) = (*k, *op);
+                            if !self.jumps_into_window(i, i + 2) {
+                                self.replace_window(i, 2, Instr::BinConst { op, k });
+                                fused = true;
+                                break;
+                            }
+                        }
+                        (Instr::ForNext(t), Instr::StoreName(nm)) if fast_kind(kinds, *nm) => {
+                            let (t, nm) = (*t, *nm);
+                            if !self.jumps_into_window(i, i + 2) {
+                                let target = if (t as usize) >= i + 2 { t - 1 } else { t };
+                                self.replace_window(i, 2, Instr::ForNextStore { target, name: nm });
+                                fused = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if i + 2 < n {
+                    if let (Instr::LoadName(o), Instr::Swap, Instr::StoreAttr(a)) =
+                        (&self.code[i], &self.code[i + 1], &self.code[i + 2])
+                    {
+                        if fast_kind(kinds, *o) && !self.jumps_into_window(i, i + 3) {
+                            let (o, a) = (*o, *a);
+                            self.replace_window(i, 3, Instr::StoreAttrStack { obj: o, attr: a });
                             fused = true;
                             break;
                         }
@@ -1806,6 +1890,7 @@ fn jump_target(instr: &Instr) -> Option<u32> {
         | Instr::ForNext(t)
         | Instr::SetupTry(t)
         | Instr::LoadSubscrJumpFalse { target: t }
+        | Instr::ForNextStore { target: t, .. }
         | Instr::CompareJumpFalse { target: t, .. } => Some(*t),
         _ => None,
     }
@@ -1820,6 +1905,7 @@ fn jump_target_mut(instr: &mut Instr) -> Option<&mut u32> {
         | Instr::ForNext(t)
         | Instr::SetupTry(t)
         | Instr::LoadSubscrJumpFalse { target: t }
+        | Instr::ForNextStore { target: t, .. }
         | Instr::CompareJumpFalse { target: t, .. } => Some(t),
         _ => None,
     }

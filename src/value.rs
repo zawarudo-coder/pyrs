@@ -129,8 +129,12 @@ impl Dict {
 #[derive(Clone)]
 pub struct ClassData {
     pub name: String,
+    /// Unique identity for inline attribute caches (never reused).
+    pub id: u64,
     pub bases: Vec<Rc<RefCell<ClassData>>>,
-    pub dict: FastMap<String, Value>,
+    pub dict: Vec<(String, Value)>,
+    /// Instance attribute names in first-assigned order (hidden-class slots).
+    pub attr_slots: RefCell<Vec<String>>,
 }
 
 /// Whether a value may be used as a dict key / set element.
@@ -164,7 +168,8 @@ pub fn set_remove(s: &Rc<RefCell<Vec<Value>>>, x: &Value) -> Option<Value> {
 #[derive(Clone)]
 pub struct InstanceData {
     pub class: Rc<RefCell<ClassData>>,
-    pub attrs: FastMap<String, Value>,
+    /// Attribute values indexed by `ClassData::attr_slots` (None = unset).
+    pub attrs: Vec<Option<Value>>,
 }
 
 #[derive(Clone)]

@@ -44,6 +44,11 @@ const CASES: &[(&str, &str, &str)] = &[
         include_str!("../examples/soak.py"),
         include_str!("../examples/soak.out"),
     ),
+    (
+        "oop",
+        include_str!("../examples/oop.py"),
+        include_str!("../examples/oop.out"),
+    ),
 ];
 
 #[test]

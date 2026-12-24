@@ -697,3 +697,90 @@ print(s, "a,b".split(","))
 fn value_stays_compact() {
     assert!(std::mem::size_of::<Value>() <= 24);
 }
+
+#[test]
+fn oop_attribute_and_method_semantics() {
+    let src = r#"
+class Counter:
+    total = 0
+    def __init__(self, start):
+        self.n = start
+    def inc(self, by=1):
+        self.n += by
+        return self.n
+c = Counter(10)
+c.extra = 5
+print(c.inc(), c.inc(3), c.n, c.extra, c.total)
+c.total = 7
+print(c.total, Counter.total)
+del c.extra
+print(hasattr(c, "extra"), hasattr(c, "n"))
+class Base:
+    def who(self):
+        return "base"
+class Child(Base):
+    pass
+print(Child().who())
+class Pair:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+    def __eq__(self, other):
+        return self.a == other.a and self.b == other.b
+    def __add__(self, other):
+        return Pair(self.a + other.a, self.b + other.b)
+    def __repr__(self):
+        return "Pair(%r, %r)" % (self.a, self.b)
+print(Pair(1, 2) == Pair(1, 2), Pair(1, 2) == Pair(2, 1), repr(Pair(1, 2) + Pair(3, 4)))
+"#;
+    assert_eq!(
+        out(src),
+        "11 14 14 5 0\n7 0\nFalse True\nbase\nTrue False Pair(4, 6)\n"
+    );
+}
+
+#[test]
+fn attr_inline_cache_is_safe_across_vms() {
+    use pyrs::compile;
+    use pyrs::vm::Vm;
+
+    // One compiled `read_x` function and one compiled runner, executed in two
+    // VMs whose classes give the shared attribute-load site different layouts.
+    let defs = compile("def read_x(o):\n    return o.x\n").expect("compile defs");
+    let setup_a = compile("class A:\n    pass\na = A()\na.x = 10\na.y = 20\n").expect("setup A");
+    let setup_b = compile("class B:\n    pass\nb = B()\nb.y = 30\nb.x = 40\n").expect("setup B");
+    let runner = compile("print(read_x(obj))").expect("compile runner");
+
+    let mut vm_a = Vm::new();
+    let out_a = vm_a.capture_output();
+    vm_a.run_module(defs.clone()).expect("defs in vm_a");
+    let read_x = vm_a
+        .globals
+        .borrow()
+        .get("read_x")
+        .cloned()
+        .expect("read_x defined");
+    vm_a.run_module(setup_a).expect("setup A");
+    {
+        let mut g = vm_a.globals.borrow_mut();
+        let obj = g.get("a").cloned().expect("a defined");
+        g.insert("obj".to_string(), obj);
+        g.insert("read_x".to_string(), read_x.clone());
+    }
+    vm_a.run_module(runner.clone()).expect("runner in vm_a");
+    let printed_a = String::from_utf8_lossy(&out_a.borrow()).into_owned();
+    assert_eq!(printed_a, "10\n");
+
+    let mut vm_b = Vm::new();
+    let out_b = vm_b.capture_output();
+    vm_b.run_module(setup_b).expect("setup B");
+    {
+        let mut g = vm_b.globals.borrow_mut();
+        let obj = g.get("b").cloned().expect("b defined");
+        g.insert("obj".to_string(), obj);
+        g.insert("read_x".to_string(), read_x.clone());
+    }
+    vm_b.run_module(runner).expect("runner in vm_b");
+    let printed_b = String::from_utf8_lossy(&out_b.borrow()).into_owned();
+    assert_eq!(printed_b, "40\n");
+}

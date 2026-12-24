@@ -71,6 +71,33 @@ pub enum Instr {
     },
     DeleteSubscr,
     LoadAttr(u32),
+    /// Fused `LoadName obj; LoadAttr attr` for fast names: read an attribute
+    /// without pushing the object first.
+    LoadAttrName {
+        obj: u32,
+        attr: u32,
+    },
+    /// Fused `LoadName obj; Swap; StoreAttr attr`: consume the value on the
+    /// stack and store it on `obj.attr`.
+    StoreAttrStack {
+        obj: u32,
+        attr: u32,
+    },
+    /// Fused `LoadName obj; LoadMethod method`.
+    LoadMethodOfName {
+        obj: u32,
+        method: u32,
+    },
+    /// Fused `Const k; Bin op`: apply `op` with a constant right operand.
+    BinConst {
+        op: BinOp,
+        k: u32,
+    },
+    /// Fused `ForNext target; StoreName name` for fast names.
+    ForNextStore {
+        target: u32,
+        name: u32,
+    },
     /// Resolves a method call target without materialising a bound method:
     /// pushes `receiver` (or None) then the callable.
     LoadMethod(u32),
@@ -143,6 +170,13 @@ pub enum NameKind {
 pub struct CodeObject {
     pub name: String,
     pub params: Vec<String>,
+    /// Per-instruction inline cache for `LoadAttr`/`StoreAttr`:
+    /// `(class id, attribute slot)`.
+    pub attr_cache: std::cell::RefCell<Vec<(u64, u32)>>,
+    /// Precomputed call setup flags derived from `name_kinds`.
+    pub has_fast: bool,
+    pub has_cells: bool,
+    pub has_local_cells: bool,
     /// Index in `names` for each parameter (parallel to `params`).
     pub param_indices: Vec<u32>,
     /// Resolution kind for each entry of `names`.
@@ -231,6 +265,21 @@ impl CodeObject {
                     let kw: Vec<String> = kwnames.iter().map(name).collect();
                     format!("CALL {argc} kw={kw:?}")
                 }
+            }
+            Instr::LoadAttrName { obj, attr } => {
+                format!("LOAD_ATTR_NAME {}.{}", name(obj), name(attr))
+            }
+            Instr::StoreAttrStack { obj, attr } => {
+                format!("STORE_ATTR_STACK {}.{}", name(obj), name(attr))
+            }
+            Instr::LoadMethodOfName { obj, method } => {
+                format!("LOAD_METHOD_NAME {}.{}", name(obj), name(method))
+            }
+            Instr::BinConst { op, k } => {
+                format!("BIN_CONST {op:?} {}", self.fmt_const(*k))
+            }
+            Instr::ForNextStore { target, name: nm } => {
+                format!("FOR_NEXT_STORE {} -> {target}", name(nm))
             }
             Instr::LoadMethod(i) => format!("LOAD_METHOD {}", name(i)),
             Instr::CallMethod { argc, kwnames } => {

@@ -45,14 +45,17 @@ struct Frame {
 }
 
 impl Frame {
+    #[inline(always)]
     fn pop(&mut self) -> Value {
         self.stack.pop().expect("pyrs: value stack underflow")
     }
 
+    #[inline(always)]
     fn push(&mut self, v: Value) {
         self.stack.push(v);
     }
 
+    #[inline(always)]
     fn peek(&self) -> Value {
         self.stack.last().cloned().unwrap_or(Value::None)
     }
@@ -83,6 +86,7 @@ pub struct Vm {
     /// Recycled frame vectors (locals / temps / stack) to cut malloc churn
     /// in call-heavy code.
     pool_fast: Vec<Vec<Option<Value>>>,
+    pool_cells: Vec<Vec<Option<Cell>>>,
     pool_temps: Vec<Vec<Value>>,
     pool_stack: Vec<Vec<Value>>,
 }
@@ -98,6 +102,7 @@ impl Vm {
             last_exc: None,
             known_classes: HashMap::new(),
             pool_fast: Vec::new(),
+            pool_cells: Vec::new(),
             pool_temps: Vec::new(),
             pool_stack: Vec::new(),
             ext_classes: HashMap::new(),
@@ -183,10 +188,13 @@ impl Vm {
             Some(p) => vec![self.ext_class(p)],
             None => Vec::new(),
         };
+        let id = new_class_id();
         let c = Rc::new(RefCell::new(ClassData {
             name: name.to_string(),
+            id,
             bases,
-            dict: FastMap::default(),
+            dict: Vec::new(),
+            attr_slots: RefCell::new(Vec::new()),
         }));
         self.ext_classes.insert(name, c.clone());
         c
@@ -194,7 +202,7 @@ impl Vm {
 
     /// Depth-first lookup of `name` in a class and its bases.
     pub(crate) fn class_attr(&self, class: &Rc<RefCell<ClassData>>, name: &str) -> Option<Value> {
-        if let Some(v) = class.borrow().dict.get(name) {
+        if let Some(v) = attr_get(&class.borrow().dict, name) {
             return Some(v.clone());
         }
         let bases = class.borrow().bases.clone();
@@ -245,7 +253,18 @@ impl Vm {
                     ),
                 }
             }
-            NameKind::Module | NameKind::Global => self.global_or_builtin(name),
+            NameKind::Module => self.global_or_builtin(name),
+            NameKind::Global => {
+                self.sync_global_cache(frame, code);
+                if let Some(v) = frame.fast.get(idx).and_then(|s| s.clone()) {
+                    return Ok(v);
+                }
+                let v = self.global_or_builtin(name)?;
+                if idx < frame.fast.len() {
+                    frame.fast[idx] = Some(v.clone());
+                }
+                Ok(v)
+            }
             NameKind::Class => {
                 if let Some(ns) = &frame.locals {
                     if let Some(v) = ns.borrow().get(name) {
@@ -315,9 +334,33 @@ impl Vm {
                         ),
                     };
                 }
-                self.global_or_builtin(name)
+                // Not an enclosing variable: module global or builtin, cached
+                // in the fast slot for this globals generation.
+                self.sync_global_cache(frame, code);
+                if let Some(v) = frame.fast.get(idx).and_then(|s| s.clone()) {
+                    return Ok(v);
+                }
+                let v = self.global_or_builtin(name)?;
+                if idx < frame.fast.len() {
+                    frame.fast[idx] = Some(v.clone());
+                }
+                Ok(v)
             }
         }
+    }
+
+    /// Drops cached global lookups on function frames when a `global`
+    /// write/delete bumped the globals generation.
+    fn sync_global_cache(&mut self, frame: &mut Frame, code: &CodeObject) {
+        if frame.gen == self.globals_gen {
+            return;
+        }
+        for (i, k) in code.name_kinds.iter().enumerate() {
+            if matches!(k, NameKind::Free | NameKind::Global) && i < frame.fast.len() {
+                frame.fast[i] = None;
+            }
+        }
+        frame.gen = self.globals_gen;
     }
 
     fn global_or_builtin(&self, name: &str) -> Result<Value, PyError> {
@@ -491,6 +534,7 @@ impl Default for Vm {
     }
 }
 
+#[inline(always)]
 fn set_param(
     fast: &mut [Option<Value>],
     cells: &mut [Option<Cell>],
@@ -507,6 +551,7 @@ fn set_param(
     }
 }
 
+#[inline(always)]
 fn param_bound(
     fast: &[Option<Value>],
     cells: &[Option<Cell>],
@@ -519,6 +564,128 @@ fn param_bound(
     } else {
         fast[idx].is_some()
     }
+}
+
+static NEXT_CLASS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Process-unique class identity, safe to cache in shared code objects.
+fn new_class_id() -> u64 {
+    NEXT_CLASS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Slot index of `name` in the class's instance-attribute table.
+fn attr_get<'a>(attrs: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+fn attr_set(attrs: &mut Vec<(String, Value)>, name: &str, value: Value) {
+    if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == name) {
+        *v = value;
+    } else {
+        attrs.push((name.to_string(), value));
+    }
+}
+
+fn attr_del(attrs: &mut Vec<(String, Value)>, name: &str) -> bool {
+    if let Some(pos) = attrs.iter().position(|(k, _)| k == name) {
+        attrs.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn class_slot(class: &Rc<RefCell<ClassData>>, name: &str) -> Option<u32> {
+    let c = class.borrow();
+    let slots = c.attr_slots.borrow();
+    slots.iter().position(|n| n == name).map(|p| p as u32)
+}
+
+fn class_slot_or_insert(class: &Rc<RefCell<ClassData>>, name: &str) -> u32 {
+    let c = class.borrow();
+    if let Some(p) = c.attr_slots.borrow().iter().position(|n| n == name) {
+        return p as u32;
+    }
+    let mut slots = c.attr_slots.borrow_mut();
+    let p = slots.len() as u32;
+    slots.push(name.to_string());
+    p
+}
+
+fn inst_get_attr(
+    inst: &Rc<RefCell<InstanceData>>,
+    class: &Rc<RefCell<ClassData>>,
+    name: &str,
+) -> Option<Value> {
+    let slot = class_slot(class, name)?;
+    let b = inst.borrow();
+    b.attrs.get(slot as usize).and_then(|o| o.clone())
+}
+
+fn inst_set_attr(
+    inst: &Rc<RefCell<InstanceData>>,
+    class: &Rc<RefCell<ClassData>>,
+    name: &str,
+    value: Value,
+) {
+    let slot = class_slot_or_insert(class, name) as usize;
+    let mut b = inst.borrow_mut();
+    if b.attrs.len() <= slot {
+        b.attrs.resize(slot + 1, None);
+    }
+    b.attrs[slot] = Some(value);
+}
+
+fn inst_del_attr(
+    inst: &Rc<RefCell<InstanceData>>,
+    class: &Rc<RefCell<ClassData>>,
+    name: &str,
+) -> bool {
+    let Some(slot) = class_slot(class, name) else {
+        return false;
+    };
+    let mut b = inst.borrow_mut();
+    match b.attrs.get_mut(slot as usize) {
+        Some(v) if v.is_some() => {
+            *v = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Materialises constant `k` of `code` as a runtime value.
+#[inline]
+fn const_value(code: &CodeObject, k: u32) -> Value {
+    match code.consts.get(k as usize) {
+        Some(Constant::Int(x)) => Value::Int(*x),
+        Some(Constant::Float(x)) => Value::Float(*x),
+        Some(Constant::Str(s)) => Value::Str(Rc::new(s.clone())),
+        Some(Constant::Bool(b)) => Value::Bool(*b),
+        Some(Constant::None) | Some(Constant::Code(_)) | None => Value::None,
+    }
+}
+
+/// Takes a recycled vector with exactly `len` slots. Pooled vectors are kept
+/// reset (all None) at recycle time, so a length match needs no filling.
+#[inline]
+fn take_pooled<T: Clone>(
+    pool: &mut Vec<Vec<T>>,
+    len: usize,
+    make: impl FnOnce() -> Vec<T>,
+) -> Option<Vec<T>> {
+    if let Some(pos) = pool.iter().position(|v| v.len() == len) {
+        return Some(pool.swap_remove(pos));
+    }
+    pool.pop().map(|mut v| {
+        v.clear();
+        if len > 0 {
+            if let Some(first) = make().into_iter().next() {
+                v.resize(len, first);
+            }
+        }
+        v
+    })
 }
 
 fn map_store<S: std::hash::BuildHasher>(
@@ -620,7 +787,7 @@ impl Vm {
 
             // Hot instructions are handled by `step_hot` (kept out of this
             // frame so recursion depth does not pay for its locals).
-            match self.step_hot(frame, &code, instr) {
+            match self.step_hot(frame, &code, ip, instr) {
                 Ok(Hot::Next) => continue,
                 Ok(Hot::Cold) => {}
                 Ok(Hot::Returned) => return Ok(frame.pop()),
@@ -665,10 +832,14 @@ impl Vm {
 
     /// One interpreter step for the instructions that dominate loops. Returns
     /// `Hot::Cold` for anything delegated to `exec_instr`.
+    /// Inlined into the dispatch loop in optimized builds; kept as a separate
+    /// frame in debug builds so deep recursion does not overflow the stack.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn step_hot(
         &mut self,
         frame: &mut Frame,
         code: &Rc<CodeObject>,
+        ip: usize,
         instr: &Instr,
     ) -> Result<Hot, Box<PyError>> {
         match instr {
@@ -923,10 +1094,125 @@ impl Vm {
                 let result = self.call_value(&func, args, kwargs)?;
                 frame.push(result);
             }
+            Instr::LoadAttr(i) => {
+                let name = &code.names[*i as usize];
+                let obj = frame.pop();
+                if let Value::Instance(inst) = &obj {
+                    if let Some(v) = self.load_instance_attr_cached(code, ip, inst, name) {
+                        frame.push(v);
+                        return Ok(Hot::Next);
+                    }
+                }
+                let v = self.get_attr(&obj, name)?;
+                frame.push(v);
+            }
+            Instr::LoadAttrName { obj, attr } => {
+                let name = &code.names[*attr as usize];
+                let o = self.load_fast_or_module(frame, code, *obj as usize)?;
+                if let Value::Instance(inst) = &o {
+                    if let Some(v) = self.load_instance_attr_cached(code, ip, inst, name) {
+                        frame.push(v);
+                        return Ok(Hot::Next);
+                    }
+                }
+                let v = self.get_attr(&o, name)?;
+                frame.push(v);
+            }
+            Instr::StoreAttrStack { obj, attr } => {
+                let name = &code.names[*attr as usize];
+                let val = frame.pop();
+                let o = self.load_fast_or_module(frame, code, *obj as usize)?;
+                if let Value::Instance(inst) = &o {
+                    let cls = inst.borrow().class.clone();
+                    let cid = cls.borrow().id;
+                    let cached = code.attr_cache.borrow()[ip];
+                    let slot = if cached.0 == cid && cid != 0 {
+                        cached.1
+                    } else {
+                        let s = class_slot_or_insert(&cls, name);
+                        code.attr_cache.borrow_mut()[ip] = (cid, s);
+                        s
+                    } as usize;
+                    let mut b = inst.borrow_mut();
+                    if b.attrs.len() <= slot {
+                        b.attrs.resize(slot + 1, None);
+                    }
+                    b.attrs[slot] = Some(val);
+                    return Ok(Hot::Next);
+                }
+                self.set_attr(&o, name, val)?;
+            }
+            Instr::LoadMethodOfName { obj, method } => {
+                let name = &code.names[*method as usize];
+                let o = self.load_fast_or_module(frame, code, *obj as usize)?;
+                let (receiver, callable) = self.get_method(o, name)?;
+                match receiver {
+                    Some(r) => frame.push(r),
+                    None => frame.push(Value::None),
+                }
+                frame.push(callable);
+            }
+            Instr::BinConst { op, k } => {
+                let a = frame.pop();
+                let b = const_value(code, *k);
+                let r = self.fast_binop(*op, &a, &b, false)?;
+                frame.push(r);
+            }
+            Instr::ForNextStore { target, name } => {
+                let nextv = if let Some(Value::Iter(it)) = frame.stack.last() {
+                    it.borrow_mut().next_value()
+                } else if let Some(Value::Instance(_)) = frame.stack.last() {
+                    let top = frame.peek();
+                    match self.try_dunder(&top, "__next__", Vec::new()) {
+                        Ok(Some(v)) => Some(v),
+                        Ok(None) => {
+                            return Err(Box::new(PyError::new(
+                                "TypeError",
+                                format!("'{}' object is not an iterator", type_name(&top)),
+                            )));
+                        }
+                        Err(e) if e.kind == "StopIteration" => None,
+                        Err(e) => return Err(Box::new(e)),
+                    }
+                } else {
+                    None
+                };
+                match nextv {
+                    Some(v) => self.store_fast_or_module(frame, code, *name as usize, v),
+                    None => {
+                        frame.pop();
+                        frame.ip = *target as usize;
+                    }
+                }
+            }
+            Instr::StoreAttr(i) => {
+                let name = &code.names[*i as usize];
+                let val = frame.pop();
+                let obj = frame.pop();
+                if let Value::Instance(inst) = &obj {
+                    let cls = inst.borrow().class.clone();
+                    let cid = cls.borrow().id;
+                    let cached = code.attr_cache.borrow()[ip];
+                    let slot = if cached.0 == cid && cid != 0 {
+                        cached.1
+                    } else {
+                        let s = class_slot_or_insert(&cls, name);
+                        code.attr_cache.borrow_mut()[ip] = (cid, s);
+                        s
+                    } as usize;
+                    let mut b = inst.borrow_mut();
+                    if b.attrs.len() <= slot {
+                        b.attrs.resize(slot + 1, None);
+                    }
+                    b.attrs[slot] = Some(val);
+                    return Ok(Hot::Next);
+                }
+                self.set_attr(&obj, name, val)?;
+            }
             Instr::LoadMethod(i) => {
                 let name = &code.names[*i as usize];
                 let obj = frame.pop();
-                let (receiver, callable) = self.get_method(&obj, name)?;
+                let (receiver, callable) = self.get_method(obj, name)?;
                 match receiver {
                     Some(r) => frame.push(r),
                     None => frame.push(Value::None),
@@ -982,19 +1268,13 @@ impl Vm {
             Instr::InplaceName { dst, src, op } => {
                 let a = self.load_fast_or_module(frame, code, *dst as usize)?;
                 let b = self.load_fast_or_module(frame, code, *src as usize)?;
-                let r = self.inplace_op(*op, &a, &b)?;
+                let r = self.fast_binop(*op, &a, &b, true)?;
                 self.store_fast_or_module(frame, code, *dst as usize, r);
             }
             Instr::InplaceNameConst { dst, k, op } => {
                 let a = self.load_fast_or_module(frame, code, *dst as usize)?;
-                let b = match code.consts.get(*k as usize) {
-                    Some(Constant::Int(x)) => Value::Int(*x),
-                    Some(Constant::Float(x)) => Value::Float(*x),
-                    Some(Constant::Str(s)) => Value::Str(Rc::new(s.clone())),
-                    Some(Constant::Bool(b)) => Value::Bool(*b),
-                    Some(Constant::None) | Some(Constant::Code(_)) | None => Value::None,
-                };
-                let r = self.inplace_op(*op, &a, &b)?;
+                let b = const_value(code, *k);
+                let r = self.fast_binop(*op, &a, &b, true)?;
                 self.store_fast_or_module(frame, code, *dst as usize, r);
             }
             Instr::GetIter => {
@@ -1214,10 +1494,16 @@ impl Vm {
         }
     }
 
-    /// `a op= b` for the fused name superinstructions: int fast path, then
-    /// the generic in-place binary op (dunders, list/str in-place, errors).
+    /// Int fast path for binary ops, then the generic op (dunders, list/str
+    /// in-place, errors). Used by the fused binary superinstructions.
     #[inline]
-    fn inplace_op(&mut self, op: BinOp, a: &Value, b: &Value) -> Result<Value, Box<PyError>> {
+    fn fast_binop(
+        &mut self,
+        op: BinOp,
+        a: &Value,
+        b: &Value,
+        inplace: bool,
+    ) -> Result<Value, Box<PyError>> {
         if let (Value::Int(x), Value::Int(y)) = (a, b) {
             match op {
                 BinOp::Add => match x.checked_add(*y) {
@@ -1256,7 +1542,7 @@ impl Vm {
                 _ => {}
             }
         }
-        self.binary_op(op, a, b, true).map_err(Box::new)
+        self.binary_op(op, a, b, inplace).map_err(Box::new)
     }
 
     fn exec_instr(
@@ -1748,10 +2034,13 @@ impl Vm {
                         }
                     }
                 }
+                let cid = new_class_id();
                 let class = Rc::new(RefCell::new(ClassData {
                     name: cname.clone(),
+                    id: cid,
                     bases: base_classes,
-                    dict: FastMap::default(),
+                    dict: Vec::new(),
+                    attr_slots: RefCell::new(Vec::new()),
                 }));
                 let ns = Rc::new(RefCell::new(FastMap::default()));
                 let parent = Self::defining_scope(frame);
@@ -1774,7 +2063,7 @@ impl Vm {
                 let res = self.execute_frame(&mut body_frame);
                 self.depth -= 1;
                 res?;
-                let dict = ns.borrow().clone();
+                let dict: Vec<(String, Value)> = ns.borrow_mut().drain().collect();
                 class.borrow_mut().dict = dict;
                 self.known_classes.insert(cname.clone(), class.clone());
                 frame.push(Value::Class(class));
@@ -1782,6 +2071,11 @@ impl Vm {
             Instr::CompareJumpFalse { .. }
             | Instr::LoadSubscrJumpFalse { .. }
             | Instr::StoreSubscrFast { .. }
+            | Instr::LoadAttrName { .. }
+            | Instr::StoreAttrStack { .. }
+            | Instr::LoadMethodOfName { .. }
+            | Instr::BinConst { .. }
+            | Instr::ForNextStore { .. }
             | Instr::LoadMethod(..)
             | Instr::CallMethod { .. }
             | Instr::InplaceName { .. }
@@ -1881,42 +2175,23 @@ impl Vm {
         }
 
         // Fast slots and closure cells are sized by the code's name table.
-        let mut need_cells = false;
-        let mut has_local_cells = false;
-        let mut need_fast = false;
-        for kind in &code.name_kinds {
-            match kind {
-                NameKind::LocalFast => need_fast = true,
-                NameKind::LocalCell => {
-                    need_cells = true;
-                    has_local_cells = true;
-                }
-                NameKind::Nonlocal | NameKind::Free => need_cells = true,
-                NameKind::Module | NameKind::Class | NameKind::Global => {}
-            }
-        }
-        if code
-            .param_indices
-            .iter()
-            .any(|pi| code.name_kinds[*pi as usize] != NameKind::LocalCell)
-        {
-            need_fast = true;
-        }
+        let need_cells = code.has_cells;
+        let has_local_cells = code.has_local_cells;
+        let need_fast = code.has_fast;
         let names_len = code.names.len();
         let mut fast: Vec<Option<Value>> = if need_fast {
-            match self.pool_fast.pop() {
-                Some(mut v) => {
-                    v.clear();
-                    v.resize(names_len, None);
-                    v
-                }
+            match take_pooled(&mut self.pool_fast, names_len, || vec![None; names_len]) {
+                Some(v) => v,
                 None => vec![None; names_len],
             }
         } else {
             Vec::new()
         };
         let mut cells: Vec<Option<Cell>> = if need_cells {
-            vec![None; names_len]
+            match take_pooled(&mut self.pool_cells, names_len, || vec![None; names_len]) {
+                Some(v) => v,
+                None => vec![None; names_len],
+            }
         } else {
             Vec::new()
         };
@@ -1939,6 +2214,7 @@ impl Vm {
         for (i, v) in args.into_iter().enumerate() {
             set_param(&mut fast, &mut cells, &code, start + i, v);
         }
+        let mut bound_count = given;
         for (k, v) in kwargs {
             match code.params.iter().position(|p| p == &k) {
                 Some(slot) => {
@@ -1949,6 +2225,7 @@ impl Vm {
                         );
                     }
                     set_param(&mut fast, &mut cells, &code, slot, v);
+                    bound_count += 1;
                 }
                 None => {
                     return Self::err(
@@ -1958,31 +2235,29 @@ impl Vm {
                 }
             }
         }
-        let nd = f.defaults.len();
-        let first_default = n.saturating_sub(nd);
-        for slot in 0..n {
-            if !param_bound(&fast, &cells, &code, slot) {
-                if slot >= first_default && slot - first_default < nd {
-                    let v = f.defaults[slot - first_default].clone();
-                    set_param(&mut fast, &mut cells, &code, slot, v);
-                } else {
-                    return Self::err(
-                        "TypeError",
-                        format!(
-                            "{}() missing required positional argument: '{}'",
-                            code.name, code.params[slot]
-                        ),
-                    );
+        if bound_count < n {
+            let nd = f.defaults.len();
+            let first_default = n.saturating_sub(nd);
+            for slot in 0..n {
+                if !param_bound(&fast, &cells, &code, slot) {
+                    if slot >= first_default && slot - first_default < nd {
+                        let v = f.defaults[slot - first_default].clone();
+                        set_param(&mut fast, &mut cells, &code, slot, v);
+                    } else {
+                        return Self::err(
+                            "TypeError",
+                            format!(
+                                "{}() missing required positional argument: '{}'",
+                                code.name, code.params[slot]
+                            ),
+                        );
+                    }
                 }
             }
         }
         let ntemps = code.ntemps as usize;
-        let temps = match self.pool_temps.pop() {
-            Some(mut v) => {
-                v.clear();
-                v.resize(ntemps, Value::None);
-                v
-            }
+        let temps = match take_pooled(&mut self.pool_temps, ntemps, || vec![Value::None; ntemps]) {
+            Some(v) => v,
             None => vec![Value::None; ntemps],
         };
         let stack = match self.pool_stack.pop() {
@@ -2001,7 +2276,7 @@ impl Vm {
             cells,
             scope_vars,
             parent: f.closure.clone(),
-            gen: 0,
+            gen: self.globals_gen,
             dirty: Vec::new(),
             dirty_flags: Vec::new(),
             temps,
@@ -2010,11 +2285,23 @@ impl Vm {
         self.depth += 1;
         let res = self.execute_frame(&mut frame);
         self.depth -= 1;
-        frame.fast.clear();
-        frame.temps.clear();
+        // Recycled vectors keep their length with every slot reset to None so
+        // the next same-shaped call skips the fill entirely.
+        for slot in frame.fast.iter_mut() {
+            *slot = None;
+        }
+        for slot in frame.cells.iter_mut() {
+            *slot = None;
+        }
+        for slot in frame.temps.iter_mut() {
+            *slot = Value::None;
+        }
         frame.stack.clear();
         if frame.fast.capacity() > 0 && self.pool_fast.len() < 8 {
             self.pool_fast.push(std::mem::take(&mut frame.fast));
+        }
+        if frame.cells.capacity() > 0 && self.pool_cells.len() < 8 {
+            self.pool_cells.push(std::mem::take(&mut frame.cells));
         }
         if frame.temps.capacity() > 0 && self.pool_temps.len() < 8 {
             self.pool_temps.push(std::mem::take(&mut frame.temps));
@@ -2039,9 +2326,10 @@ impl Vm {
         args: Vec<Value>,
         kwargs: Vec<(String, Value)>,
     ) -> Result<Value, PyError> {
+        let nslots = class.borrow().attr_slots.borrow().len();
         let inst = Value::Instance(Rc::new(RefCell::new(InstanceData {
             class: class.clone(),
-            attrs: FastMap::default(),
+            attrs: vec![None; nslots],
         })));
         if let Some(init) = self.class_attr(class, "__init__") {
             match init {
@@ -2055,9 +2343,7 @@ impl Vm {
             }
         } else if self.is_exception_class(class) {
             if let Value::Instance(i) = &inst {
-                i.borrow_mut()
-                    .attrs
-                    .insert("args".to_string(), Value::Tuple(Rc::new(args)));
+                inst_set_attr(i, class, "args", Value::Tuple(Rc::new(args)));
             }
         } else if !args.is_empty() || !kwargs.is_empty() {
             let name = class.borrow().name.clone();
@@ -2072,10 +2358,11 @@ impl Vm {
             Value::Extype(name) => PyError::new(name, ""),
             Value::Class(c) => PyError::new(&c.borrow().name, ""),
             Value::Instance(i) => {
-                let kind = i.borrow().class.borrow().name.clone();
-                let msg = match i.borrow().attrs.get("args") {
+                let cls = i.borrow().class.clone();
+                let kind = cls.borrow().name.clone();
+                let msg = match inst_get_attr(&i, &cls, "args") {
                     Some(Value::Tuple(t)) => t.first().map(to_str).unwrap_or_default(),
-                    Some(other) => to_str(other),
+                    Some(other) => to_str(&other),
                     None => String::new(),
                 };
                 PyError::new(&kind, msg)
@@ -2164,7 +2451,7 @@ impl Vm {
                 let cls = self.ext_class("object");
                 Ok(Value::Instance(Rc::new(RefCell::new(InstanceData {
                     class: cls,
-                    attrs: FastMap::default(),
+                    attrs: Vec::new(),
                 }))))
             }
             _ if builtins::is_exception_type(name) => {
@@ -2581,21 +2868,24 @@ impl Vm {
             }
             _ => return Self::err("TypeError", "type() argument 2 must be tuple"),
         }
-        let mut dict: FastMap<String, Value> = FastMap::default();
+        let mut dict: Vec<(String, Value)> = Vec::new();
         match &args[2] {
             Value::Dict(d) => {
                 for (k, v) in d.borrow().entries.iter() {
                     if let Value::Str(s) = k {
-                        dict.insert((**s).clone(), v.clone());
+                        dict.push(((**s).clone(), v.clone()));
                     }
                 }
             }
             _ => return Self::err("TypeError", "type() argument 3 must be dict"),
         }
+        let id = new_class_id();
         let class = Rc::new(RefCell::new(ClassData {
             name: name.clone(),
+            id,
             bases: base_classes,
             dict,
+            attr_slots: RefCell::new(Vec::new()),
         }));
         self.known_classes.insert(name, class.clone());
         Ok(Value::Class(class))
@@ -3690,18 +3980,21 @@ impl Vm {
     /// Resolution for `LoadMethod`: returns `(receiver, callable)`. The
     /// receiver is `Some` when the attribute is an unbound class function
     /// that must be called with the object as `self`.
-    fn get_method(&mut self, obj: &Value, name: &str) -> Result<(Option<Value>, Value), PyError> {
-        if let Value::Instance(inst) = obj {
+    fn get_method(&mut self, obj: Value, name: &str) -> Result<(Option<Value>, Value), PyError> {
+        if let Value::Instance(inst) = &obj {
             let (direct, cls) = {
                 let b = inst.borrow();
-                (b.attrs.get(name).cloned(), b.class.clone())
+                let cls = b.class.clone();
+                let slot = class_slot(&cls, name);
+                let direct = slot.and_then(|s| b.attrs.get(s as usize).and_then(|o| o.clone()));
+                (direct, cls)
             };
             if let Some(v) = direct {
                 return Ok((None, v));
             }
             if let Some(attr) = self.class_attr(&cls, name) {
                 if matches!(attr, Value::Function(_)) {
-                    return Ok((Some(obj.clone()), attr));
+                    return Ok((Some(obj), attr));
                 }
                 return Ok((None, attr));
             }
@@ -3714,18 +4007,42 @@ impl Vm {
                 format!("'{cname}' object has no attribute '{name}'"),
             );
         }
-        let v = self.get_attr(obj, name)?;
+        let v = self.get_attr(&obj, name)?;
         Ok((None, v))
+    }
+
+    /// Inline-cached instance attribute read: `(class id, slot)` lives in
+    /// the code object next to the instruction.
+    #[inline]
+    fn load_instance_attr_cached(
+        &self,
+        code: &CodeObject,
+        ip: usize,
+        inst: &Rc<RefCell<InstanceData>>,
+        name: &str,
+    ) -> Option<Value> {
+        let cls = inst.borrow().class.clone();
+        let cid = cls.borrow().id;
+        let cached = code.attr_cache.borrow()[ip];
+        let slot = if cached.0 == cid && cid != 0 {
+            Some(cached.1)
+        } else if let Some(s) = class_slot(&cls, name) {
+            code.attr_cache.borrow_mut()[ip] = (cid, s);
+            Some(s)
+        } else {
+            None
+        };
+        let s = slot?;
+        inst.borrow().attrs.get(s as usize).and_then(|o| o.clone())
     }
 
     pub(crate) fn get_attr(&mut self, obj: &Value, name: &str) -> Result<Value, PyError> {
         match obj {
             Value::Instance(inst) => {
-                let direct = inst.borrow().attrs.get(name).cloned();
-                if let Some(v) = direct {
+                let cls = inst.borrow().class.clone();
+                if let Some(v) = inst_get_attr(inst, &cls, name) {
                     return Ok(v);
                 }
-                let cls = inst.borrow().class.clone();
                 if let Some(attr) = self.class_attr(&cls, name) {
                     return Ok(bind_attr(obj.clone(), attr));
                 }
@@ -3814,11 +4131,12 @@ impl Vm {
     ) -> Result<(), PyError> {
         match obj {
             Value::Instance(i) => {
-                i.borrow_mut().attrs.insert(name.to_string(), value);
+                let cls = i.borrow().class.clone();
+                inst_set_attr(i, &cls, name, value);
                 Ok(())
             }
             Value::Class(c) => {
-                c.borrow_mut().dict.insert(name.to_string(), value);
+                attr_set(&mut c.borrow_mut().dict, name, value);
                 Ok(())
             }
             other => Self::err(
@@ -3834,7 +4152,8 @@ impl Vm {
     pub(crate) fn del_attr(&mut self, obj: &Value, name: &str) -> Result<(), PyError> {
         match obj {
             Value::Instance(i) => {
-                let removed = i.borrow_mut().attrs.remove(name).is_some();
+                let cls = i.borrow().class.clone();
+                let removed = inst_del_attr(i, &cls, name);
                 if removed {
                     Ok(())
                 } else {
@@ -3846,7 +4165,7 @@ impl Vm {
                 }
             }
             Value::Class(c) => {
-                let removed = c.borrow_mut().dict.remove(name).is_some();
+                let removed = attr_del(&mut c.borrow_mut().dict, name);
                 if removed {
                     Ok(())
                 } else {

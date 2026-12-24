@@ -17,6 +17,9 @@ echo 'print(sum(range(101)))' | ./target/release/pyrs
 ./target/release/pyrs -d script.py    # disassemble instead of running
 ```
 
+See [`INSTALL.md`](INSTALL.md) for the full installation guide (CLI install,
+Rust library usage, tests, benchmarks, troubleshooting).
+
 Errors print a Python-style traceback to stderr and exit with status 1;
 syntax errors exit with `SyntaxError: line N: ...`.
 
@@ -37,8 +40,8 @@ let (value, printed) = pyrs::run_capture("print('hi')")?;
 | `src/lexer.rs` | Tokenizer: indentation (`Indent`/`Dedent`), numbers, strings/escapes, operators |
 | `src/ast.rs` | Expression and statement nodes |
 | `src/parser.rs` | Recursive-descent parser over CPython's grammar shape |
-| `src/compiler.rs` | Scope analysis (`locals`/`globals`/`nonlocals`) + bytecode emitter |
-| `src/bytecode.rs` | `Instr` instruction set, `Constant`, `CodeObject` (+ disassembler) |
+| `src/compiler.rs` | Scope analysis (`locals`/`globals`/`nonlocals`), bytecode emitter, superinstruction peephole |
+| `src/bytecode.rs` | `Instr` instruction set, `Constant`, `CodeObject` (+ disassembler, inline attribute cache) |
 | `src/value.rs` | Runtime values, `PyError`, comparison/repr/iteration helpers |
 | `src/vm.rs` | Frames, name resolution, calls, classes & dunders, exceptions, operators |
 | `src/builtins.rs` | Builtin functions, type constructors, exception hierarchy, methods |
@@ -94,22 +97,41 @@ let (value, printed) = pyrs::run_capture("print('hi')")?;
   hash randomization are not reproduced.
 - Exception tracebacks record function names and line numbers, not source lines.
 
+## Performance
+
+The interpreter uses compiler-assigned local slots, closure cells, a module-level
+name cache, inline attribute caches, and fused superinstructions (`COMPARE_JUMP_FALSE`,
+`INPLACE_NAME`, `LOAD_ATTR_NAME`, `LOAD_METHOD_NAME`, `FOR_NEXT_STORE`, …).
+
+| benchmark (CPU time) | pyrs | CPython 3.14 |
+|---|---:|---:|
+| startup (`-c pass`) | 1.4 ms | 10.0 ms |
+| `examples/oop.py` | 1.5 ms | 11.1 ms |
+| sieve(20k) | 6.5 ms | 13.9 ms |
+| sieve(50k) | 13.9 ms | 17.8 ms |
+| tight `while` loop (200k) | 15.0 ms | 25.1 ms |
+| `examples/soak.py` | 18.4 ms | 20.5 ms |
+| method-call micro (30k iters) | 21.1 ms | 16.5 ms |
+
+pyrs is faster end-to-end on startup, numeric loops and mixed scripts; CPython
+still wins a pure method-call micro-benchmark. See `INSTALL.md` for how to rerun.
+
 ## Tests
 
 ```bash
 cargo test
 ```
 
-- Unit tests inside `lexer.rs` and `parser.rs`.
-- `tests/interpreter.rs` — 27 end-to-end interpreter suites covering arithmetic,
+- Unit tests inside `lexer.rs` and `parser.rs` (9).
+- `tests/interpreter.rs` — 32 end-to-end interpreter suites covering arithmetic,
   strings/slices, containers/comprehensions, closures/scoping, classes/dunders,
-  iterators, exceptions/finally, loops, formatting, hashability, builtins, error kinds,
-  `run_capture`, and the disassembler.
-- `tests/examples.rs` + `examples/*.py` — 8 realistic programs (bank account, expression
-  evaluator, fizzbuzz, game of life, linked list, sorting, word count, and a sieve/matrix/
-  class workload soak test) whose golden `.out` files were produced by CPython; `cargo test`
-  fails on any output drift.
+  attributes/methods, iterators, exceptions/finally, loops, formatting, hashability,
+  builtins, error kinds, `run_capture`, and the disassembler.
+- `tests/examples.rs` + `examples/*.py` — 9 golden programs (bank account, expression
+  evaluator, fizzbuzz, game of life, linked list, OOP vectors/shapes, sorting, word
+  count, and a sieve/matrix/class soak test) whose `.out` files were produced by
+  CPython; `cargo test` fails on any output drift.
 
 ## License
 
-MIT
+MIT (see [`LICENSE`](LICENSE)).

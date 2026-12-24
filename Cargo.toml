@@ -13,5 +13,9 @@ path = "src/lib.rs"
 name = "pyrs"
 path = "src/main.rs"
 
+[profile.dev]
+# Keeps debug frames small enough for deep recursion tests.
+opt-level = 1
+
 [profile.release]
 opt-level = 3
