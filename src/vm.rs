@@ -201,6 +201,7 @@ impl Vm {
     }
 
     /// Depth-first lookup of `name` in a class and its bases.
+    #[inline]
     pub(crate) fn class_attr(&self, class: &Rc<RefCell<ClassData>>, name: &str) -> Option<Value> {
         if let Some(v) = attr_get(&class.borrow().dict, name) {
             return Some(v.clone());
@@ -3980,6 +3981,7 @@ impl Vm {
     /// Resolution for `LoadMethod`: returns `(receiver, callable)`. The
     /// receiver is `Some` when the attribute is an unbound class function
     /// that must be called with the object as `self`.
+    #[inline]
     fn get_method(&mut self, obj: Value, name: &str) -> Result<(Option<Value>, Value), PyError> {
         if let Value::Instance(inst) = &obj {
             let (direct, cls) = {
