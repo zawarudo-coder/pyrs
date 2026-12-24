@@ -96,6 +96,8 @@ let (value, printed) = pyrs::run_capture("print('hi')")?;
   is `<ClassName object>` (no module name or address), and `hash(None)` / per-process
   hash randomization are not reproduced.
 - Exception tracebacks record function names and line numbers, not source lines.
+- Raising an exception instance constructed with several arguments keeps only the
+  first message: `E("a", 2).args` is `("a",)` rather than `("a", 2)`.
 
 ## Performance
 
